@@ -1,0 +1,14 @@
+scripts:
+  setup: ./scripts/orca-vm/setup.sh
+
+environmentRecipes:
+  - id: docker-local
+    name: Docker Local
+    create: ./scripts/orca-vm/docker-create.sh
+    suspend: ./scripts/orca-vm/docker-suspend.sh
+    resume: ./scripts/orca-vm/docker-resume.sh
+    destroy: ./scripts/orca-vm/docker-destroy.sh
+    timeoutSeconds:
+      create: 120
+      destroy: 60
+    passEnv: [GH_TOKEN, GITHUB_TOKEN]

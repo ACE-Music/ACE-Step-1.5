@@ -1,0 +1,11 @@
+{
+  "baseName": "ace-step-orca",
+  "snapshotId": "",
+  "authSourceSnapshotId": "",
+  "scope": "local",
+  "project": "ace-step",
+  "port": 7331,
+  "repoUrl": "https://github.com/ACE-Step/ACE-Step-1.5.git",
+  "repoRef": "main",
+  "projectRoot": "/workspace/ACE-Step-1.5"
+}
