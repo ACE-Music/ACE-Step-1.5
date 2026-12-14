@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 CUSTOM_BASE_URL_PRESET = "__custom__"
+MINIMAX_TEXT_MODELS = ("MiniMax-M3.1-Flash", "MiniMax-M4", "MiniMax-M3")
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,38 @@ _EXTERNAL_PROVIDER_PROFILES: dict[str, ExternalProviderProfile] = {
         secret_file_name="openai_api_key.enc",
         base_url_presets=(
             ("OpenAI chat completions", "https://api.openai.com/v1/chat/completions"),
+        ),
+    ),
+    "minimax": ExternalProviderProfile(
+        provider_id="minimax",
+        label="MiniMax",
+        protocol="openai_chat",
+        default_model=MINIMAX_TEXT_MODELS[0],
+        default_base_url="https://api.minimax.io/v1/chat/completions",
+        api_key_env="ACESTEP_MINIMAX_API_KEY",
+        api_key_required=True,
+        secret_path_env="ACESTEP_MINIMAX_SECRET_PATH",
+        secret_file_name="minimax_api_key.enc",
+        base_url_presets=(
+            ("Global chat completions", "https://api.minimax.io/v1/chat/completions"),
+            ("Mainland China chat completions", "https://api.minimax.cn/v1/chat/completions"),
+            ("Mainland China (legacy)", "https://api.minimaxi.com/v1/chat/completions"),
+        ),
+    ),
+    "minimax_anthropic": ExternalProviderProfile(
+        provider_id="minimax_anthropic",
+        label="MiniMax (Anthropic API)",
+        protocol="anthropic_messages",
+        default_model=MINIMAX_TEXT_MODELS[0],
+        default_base_url="https://api.minimax.io/anthropic/v1/messages",
+        api_key_env="ACESTEP_MINIMAX_API_KEY",
+        api_key_required=True,
+        secret_path_env="ACESTEP_MINIMAX_SECRET_PATH",
+        secret_file_name="minimax_api_key.enc",
+        base_url_presets=(
+            ("Global Anthropic messages", "https://api.minimax.io/anthropic/v1/messages"),
+            ("Mainland China Anthropic messages", "https://api.minimax.cn/anthropic/v1/messages"),
+            ("Mainland China (legacy)", "https://api.minimaxi.com/anthropic/v1/messages"),
         ),
     ),
     "claude": ExternalProviderProfile(
@@ -101,7 +134,7 @@ def get_external_provider_profile(provider: str | None) -> ExternalProviderProfi
 def get_external_provider_choices() -> list[tuple[str, str]]:
     """Return provider dropdown choices as ``(label, value)`` pairs."""
 
-    order = ("zai", "openai", "claude", "ollama")
+    order = ("zai", "openai", "minimax", "minimax_anthropic", "claude", "ollama")
     return [
         (_EXTERNAL_PROVIDER_PROFILES[provider_id].label, provider_id)
         for provider_id in order
@@ -132,7 +165,13 @@ def get_external_base_url_preset_value(provider: str | None, base_url: str | Non
 
     profile = get_external_provider_profile(provider)
     normalized_base_url = (base_url or "").strip()
+    candidates = {normalized_base_url}
+    if profile.provider_id in {"minimax", "minimax_anthropic"}:
+        # MiniMax documents SDK roots; ACE-Step presets store full request endpoints.
+        root = normalized_base_url.rstrip("/")
+        suffix = "/chat/completions" if profile.protocol == "openai_chat" else "/v1/messages"
+        candidates.update((root, root + suffix))
     for _, preset_value in profile.base_url_presets:
-        if preset_value == normalized_base_url:
+        if preset_value in candidates:
             return preset_value
     return CUSTOM_BASE_URL_PRESET

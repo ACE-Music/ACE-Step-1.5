@@ -108,6 +108,7 @@ def build_request_for_protocol(
     """Build protocol-specific payload and headers."""
 
     normalized_protocol = normalize_request_protocol(protocol)
+    lower_effort = disable_thinking and model in {"MiniMax-M4", "MiniMax-M3.1-Flash"}
     if normalized_protocol == "anthropic_messages":
         if not api_key:
             raise ExternalAIClientError("Missing API key for anthropic_messages protocol.")
@@ -119,6 +120,8 @@ def build_request_for_protocol(
             "system": system_message["content"],
             "messages": [{"role": "user", "content": user_message["content"]}],
         }
+        if provider == "minimax_anthropic" and lower_effort:
+            payload["output_config"] = {"effort": "low"}
         if require_json_output:
             payload["stop_sequences"] = ["```"]
         headers = {
@@ -134,10 +137,12 @@ def build_request_for_protocol(
         "max_tokens": max_tokens or int(os.getenv("ACESTEP_OPENAI_MAX_TOKENS", "3072")),
         "temperature": 0.4,
     }
-    if require_json_output and provider in {"openai", "zai"}:
+    if require_json_output and provider in {"minimax", "openai", "zai"}:
         payload["response_format"] = {"type": "json_object"}
         payload["stop"] = ["```"]
-    if disable_thinking and provider == "zai":
+    if provider == "minimax" and lower_effort:
+        payload["reasoning_effort"] = "low"
+    if disable_thinking and (provider == "zai" or (provider == "minimax" and model == "MiniMax-M3")):
         payload["thinking"] = {"type": "disabled"}
     headers = {"Content-Type": "application/json"}
     if api_key:
