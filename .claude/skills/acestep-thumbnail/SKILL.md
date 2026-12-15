@@ -39,7 +39,7 @@ Use `AskUserQuestion` to ask the user to provide their API key, with the followi
 1. Tell the user which provider key is not configured.
 2. Provide the matching setup instructions:
    - **Google AI Studio**: Get a API key at https://aistudio.google.com/apikey — requires a Google account.
-   - **Atlas Cloud**: Create a key at https://www.atlascloud.ai/console/api-keys and export it as `ATLASCLOUD_API_KEY`.
+   - **Atlas Cloud**: Create a key at https://www.atlascloud.ai/console/api-keys?utm_source=github&utm_medium=link&utm_campaign=ACE-Step-1.5 and export it as `ATLASCLOUD_API_KEY`.
 3. Once the user provides the key:
    - **Google AI Studio**: configure it using:
      ```bash
