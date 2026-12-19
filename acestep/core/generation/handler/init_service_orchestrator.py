@@ -91,6 +91,12 @@ class InitServiceOrchestratorMixin:
             elif resolved_device == "cuda":
                 if gpu_config.cuda_supports_bfloat16():
                     self.dtype = torch.bfloat16
+                elif os.environ.get("ACESTEP_CUDA_DTYPE", "").lower() == "float32":
+                    self.dtype = torch.float32
+                    logger.info(
+                        "[initialize_service] Pre-Ampere CUDA detected: "
+                        "using float32 (ACESTEP_CUDA_DTYPE override)."
+                    )
                 else:
                     self.dtype = torch.float16
                     logger.info(
