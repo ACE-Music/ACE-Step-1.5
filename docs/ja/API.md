@@ -165,7 +165,7 @@ APIはほとんどのパラメータで **snake_case** と **camelCase** の両�
   - サーバーは5Hz LMを使用して `audio_code_string` を生成します（lm-dit動作）。
   - DiTはLM生成のコードで実行され、音楽品質が向上します。
 
-**`thinking` を有効にしたまま元のプロンプトを使う**：`text2music` では `use_cot_caption` の初期値が `true` のため、LM がプロンプトを書き換える際に指定した楽器などが抜け落ちることがあります。`false` にすると、LM は引き続きオーディオコードを生成し、DiT には元のプロンプトが渡されます。
+**`thinking` を有効にしたまま元のプロンプトを使う**：`text2music` では `use_cot_caption` の初期値が `true` のため、LM がプロンプトを書き換える際に指定した楽器などが抜け落ちることがあります。`false` にすると、DiT には元のプロンプトが渡されます。次の例では LM がオーディオコードを生成しますが、空でない `audio_code_string` を指定すると、DiT はそのコードを使います。
 
 ```json
 {"prompt": "ホルンと合唱を取り入れたオーケストラ曲", "thinking": true, "use_cot_caption": false}

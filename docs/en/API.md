@@ -166,7 +166,7 @@ Suitable for passing only text parameters, or referencing audio file paths that 
   - The server will use 5Hz LM to generate `audio_code_string` (lm-dit behavior).
   - DiT runs with LM-generated codes for enhanced music quality.
 
-**Keep your prompt while using `thinking`**: For `text2music`, `use_cot_caption` defaults to `true`, so the LM can rewrite your prompt and drop details such as instrument names. Set it to `false` to pass your original prompt to DiT while the LM still generates audio codes:
+**Keep your prompt while using `thinking`**: For `text2music`, `use_cot_caption` defaults to `true`, so the LM can rewrite your prompt and drop details such as instrument names. Set it to `false` to pass the original prompt to DiT. The LM still generates audio codes in this example. If you supply a non-empty `audio_code_string`, DiT uses those codes instead.
 
 ```json
 {"prompt": "Orchestral score with French horns and choir", "thinking": true, "use_cot_caption": false}
