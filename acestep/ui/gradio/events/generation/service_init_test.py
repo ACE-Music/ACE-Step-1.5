@@ -3,6 +3,7 @@
 import importlib
 import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -349,6 +350,67 @@ class QuantizationSelectionTests(unittest.TestCase):
                 sys.modules["torch"] = removed_torch_module
             if removed_torch_nn_module is not None:
                 sys.modules["torch.nn"] = removed_torch_nn_module
+
+class InitServiceWrapperLmCheckpointDirTests(unittest.TestCase):
+    """Verify the 5Hz LM is initialized from the configured checkpoints directory."""
+
+    def _init_with_llm(self):
+        """Run init_service_wrapper with init_llm on and return (dit_handler, llm_handler)."""
+        from acestep.ui.gradio.events.generation import service_init
+
+        dit_handler = MagicMock()
+        dit_handler.initialize_service.return_value = ("ok", True)
+        dit_handler.model = MagicMock()
+        dit_handler.is_turbo_model.return_value = True
+
+        llm_handler = MagicMock()
+        llm_handler.initialize.return_value = ("lm ok", True)
+        llm_handler.llm_initialized = True
+
+        gpu_config = MagicMock(
+            available_lm_models=["acestep-5Hz-lm-0.6B"],
+            lm_backend_restriction=None,
+            tier="tier6",
+            gpu_memory_gb=24.0,
+            max_duration_with_lm=600,
+            max_duration_without_lm=600,
+            max_batch_size_with_lm=4,
+            max_batch_size_without_lm=8,
+        )
+        with patch.object(service_init, "get_global_gpu_config", return_value=gpu_config), \
+                patch.object(service_init, "resolve_lm_backend", return_value="pt"):
+            service_init.init_service_wrapper(
+                dit_handler,
+                llm_handler,
+                "/any/path/checkpoints",
+                "acestep-v15-turbo",
+                "cpu",
+                True,  # init_llm
+                "acestep-5Hz-lm-0.6B",
+                "pt",
+                False, False, False, False, False,
+            )
+        return dit_handler, llm_handler
+
+    def test_lm_uses_custom_checkpoints_dir_from_env(self):
+        """With ACESTEP_CHECKPOINTS_DIR set, the LM must load from that directory."""
+        with tempfile.TemporaryDirectory() as custom_dir:
+            with patch.dict(os.environ, {"ACESTEP_CHECKPOINTS_DIR": custom_dir}):
+                _, llm_handler = self._init_with_llm()
+
+            actual = llm_handler.initialize.call_args.kwargs["checkpoint_dir"]
+            self.assertEqual(os.path.realpath(actual), os.path.realpath(custom_dir))
+
+    def test_lm_uses_project_checkpoints_dir_without_env(self):
+        """Without the env var, the LM keeps loading from <project_root>/checkpoints."""
+        env = {k: v for k, v in os.environ.items() if k != "ACESTEP_CHECKPOINTS_DIR"}
+        with patch.dict(os.environ, env, clear=True):
+            dit_handler, llm_handler = self._init_with_llm()
+
+        project_root = dit_handler.initialize_service.call_args[0][0]
+        actual = llm_handler.initialize.call_args.kwargs["checkpoint_dir"]
+        self.assertEqual(actual, os.path.join(project_root, "checkpoints"))
+
 
 if __name__ == "__main__":
     unittest.main()
