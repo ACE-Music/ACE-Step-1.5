@@ -153,6 +153,14 @@ API는 대부분의 파라미터에 대해 **snake_case**와 **camelCase** 명�
   - 서버는 `audio_code_string`을 생성하기 위해 5Hz LM을 사용합니다 (lm-dit 동작).
   - DiT는 향상된 음악 품질을 위해 LM이 생성한 코드를 기반으로 실행됩니다.
 
+**`thinking`을 켠 상태에서 원래 프롬프트 유지하기**: `text2music`에서는 `use_cot_caption`의 기본값이 `true`이므로 LM이 프롬프트를 다시 작성하면서 지정한 악기 등의 세부 사항을 빠뜨릴 수 있습니다. 이 값을 `false`로 설정하면 LM은 계속 오디오 코드를 생성하고 DiT에는 원래 프롬프트가 전달됩니다.
+
+```json
+{"prompt": "호른과 합창이 어우러진 관현악곡", "thinking": true, "use_cot_caption": false}
+```
+
+이 단계 전에 프롬프트가 바뀌지 않도록 `use_format`과 `sample_mode`는 끄고 `sample_query`는 생략하세요.
+
 **메타데이터 자동 완성 (조건부)**:
 
 `use_cot_caption=true` 또는 `use_cot_language=true`이거나 메타데이터 필드가 누락된 경우, 서버는 `caption`/`lyrics`를 기반으로 누락된 필드를 채우기 위해 5Hz LM을 호출할 수 있습니다:

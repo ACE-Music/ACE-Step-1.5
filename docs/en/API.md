@@ -166,6 +166,14 @@ Suitable for passing only text parameters, or referencing audio file paths that 
   - The server will use 5Hz LM to generate `audio_code_string` (lm-dit behavior).
   - DiT runs with LM-generated codes for enhanced music quality.
 
+**Keep your prompt while using `thinking`**: For `text2music`, `use_cot_caption` defaults to `true`, so the LM can rewrite your prompt and drop details such as instrument names. Set it to `false` to pass your original prompt to DiT while the LM still generates audio codes:
+
+```json
+{"prompt": "Orchestral score with French horns and choir", "thinking": true, "use_cot_caption": false}
+```
+
+Leave `use_format` and `sample_mode` off and omit `sample_query`: these options can change the prompt before this step.
+
 > **Note:** The LM is **automatically skipped** for `cover`, `repaint`, and `extract` task types, even if `thinking=true` is set. These tasks work directly with source audio and do not benefit from LM planning. Setting `thinking=true` has no effect for these tasks. The LM is only used when the task type is `text2music`, `lego`, or `complete`.
 
 **Metadata Auto-Completion (Conditional)**:

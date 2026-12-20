@@ -165,6 +165,14 @@ API 支持大多数参数的 **snake_case** 和 **camelCase** 命名。例如：
   - 服务器将使用 5Hz LM 生成 `audio_code_string`（lm-dit 行为）。
   - DiT 使用 LM 生成的代码运行，以增强音乐质量。
 
+**开启 `thinking` 并保留原始提示词**：在 `text2music` 模式下，`use_cot_caption` 默认为 `true`，LM 改写提示词时可能会遗漏指定的乐器。将其设为 `false` 后，LM 仍会生成音频代码，但 DiT 收到的是原始提示词：
+
+```json
+{"prompt": "带圆号和合唱的管弦乐配乐", "thinking": true, "use_cot_caption": false}
+```
+
+请保持 `use_format` 和 `sample_mode` 关闭，且不要传入 `sample_query`，因为这些选项可能在此之前就改变提示词。
+
 **元数据自动补全（条件性）**：
 
 当 `use_cot_caption=true` 或 `use_cot_language=true` 或元数据字段缺失时，服务器可能会调用 5Hz LM 根据 `caption`/`lyrics` 填充缺失的字段：
