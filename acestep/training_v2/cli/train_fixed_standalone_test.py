@@ -7,6 +7,7 @@ Verifies that:
 - ``build_fixed_standalone_parser`` is exported from common.py
 - The parser accepts the same flags as the ``fixed`` subcommand of ``train.py``
 - ``_run_preprocess`` rejects calls with missing required arguments
+- ``VARIANT_DIR_MAP`` covers every official variant alias (#1404)
 
 Parser tests do not require torch.  Behavioral tests that import train_fixed
 (which transitively imports torch) are separated and will be skipped when
@@ -109,6 +110,62 @@ class TestBuildFixedStandaloneParser(unittest.TestCase):
         self.assertTrue(args.preprocess)
         self.assertEqual(args.audio_dir, "/tmp/audio")
         self.assertEqual(args.tensor_output, "/tmp/tensors")
+
+
+# ---------------------------------------------------------------------------
+# Variant map tests (no torch required)
+# ---------------------------------------------------------------------------
+
+class TestVariantDirMap(unittest.TestCase):
+    """Regression tests for #1404: XL aliases rejected by path validation.
+
+    ``VARIANT_DIR_MAP`` in args.py listed only the 2B aliases, so
+    ``validate_paths`` rejected ``--model-variant xl_turbo`` (and
+    ``xl_base`` / ``xl_sft``) even though the model loader resolves them.
+    The comparison against ``model_loader._VARIANT_DIR`` uses AST
+    inspection, like the source-structure tests below, because importing
+    ``model_loader`` would require torch.
+    """
+
+    def test_xl_variants_resolve_to_xl_checkpoint_dirs(self):
+        """Each XL alias maps to its XL checkpoint subdirectory."""
+        from acestep.training_v2.cli.args import VARIANT_DIR_MAP
+        self.assertEqual(VARIANT_DIR_MAP["xl_turbo"], "acestep-v15-xl-turbo")
+        self.assertEqual(VARIANT_DIR_MAP["xl_base"], "acestep-v15-xl-base")
+        self.assertEqual(VARIANT_DIR_MAP["xl_sft"], "acestep-v15-xl-sft")
+
+    def test_all_base_model_choices_exist_in_variant_dir_map(self):
+        """Every official alias accepted by --base-model exists in the map."""
+        from acestep.training_v2.cli.args import (
+            VARIANT_DIR_MAP,
+            build_fixed_standalone_parser,
+        )
+        parser = build_fixed_standalone_parser()
+        base_model = next(
+            a for a in parser._actions if a.dest == "base_model"
+        )
+        self.assertTrue(base_model.choices)
+        for alias in base_model.choices:
+            self.assertIn(alias, VARIANT_DIR_MAP)
+
+    def test_variant_dir_map_matches_model_loader(self):
+        """CLI map and model_loader._VARIANT_DIR must not diverge again."""
+        from acestep.training_v2.cli.args import VARIANT_DIR_MAP
+        tree = ast.parse(
+            (_CLI_DIR.parent / "model_loader.py").read_text(encoding="utf-8")
+        )
+        loader_map = None
+        for node in tree.body:
+            if (
+                isinstance(node, ast.Assign)
+                and any(
+                    isinstance(t, ast.Name) and t.id == "_VARIANT_DIR"
+                    for t in node.targets
+                )
+            ):
+                loader_map = ast.literal_eval(node.value)
+        self.assertIsNotNone(loader_map, "_VARIANT_DIR not found in model_loader.py")
+        self.assertEqual(VARIANT_DIR_MAP, loader_map)
 
 
 # ---------------------------------------------------------------------------
