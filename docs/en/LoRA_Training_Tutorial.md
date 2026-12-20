@@ -386,3 +386,7 @@ For users who want more control over LoRA training — including corrected times
 | [The Settings Wizard](../sidestep/The%20Settings%20Wizard.md) | Complete wizard settings reference |
 | [Model Management](../sidestep/Model%20Management.md) | Checkpoint structure and fine-tune support |
 | [Windows Notes](../sidestep/Windows%20Notes.md) | Windows-specific setup and workarounds |
+
+### Third-party adapter training on Apple Silicon
+
+[acestep-mlx-trainer](https://github.com/itsuzef/acestep-mlx-trainer) trains LoRA and LoKr adapters for ACE-Step 1.5 Base 2B and XL Base using MLX. Upstream preprocessing still requires PyTorch. In [three matched 30-step runs per model and backend on one M4 Max](https://github.com/itsuzef/acestep-mlx-trainer/blob/4c969950e3987a0e3384d5bf4b1830ef710f306c/docs/report.md), median training throughput was 1.68× PyTorch MPS for Base 2B and 1.44× for XL Base. The benchmark did not measure inference speed or audio quality.
