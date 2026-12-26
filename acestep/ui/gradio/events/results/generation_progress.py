@@ -303,6 +303,7 @@ def generate_with_progress(
             # the requested export format failed. Use the WAV ACE-Step already
             # saved instead of discarding a valid result as a hard error.
             saved_path = exc.wav_fallback_path
+            audio_params["audio_format"] = "wav"
             logger.warning(f"[generate_with_progress] Sample {key}: {exc}")
             export_warnings.append(f"{key}: {exc.requested_format} export unavailable ({exc}), saved as WAV")
         if saved_path:

@@ -1055,6 +1055,7 @@ def generate_music(
                 except AudioExportDegradedError as exc:
                     logger.warning(f"[generate_music] Export to {audio_format} failed, using fallback: {exc.wav_fallback_path}")
                     audio_path = exc.wav_fallback_path
+                    audio_params["audio_format"] = "wav"
                 except Exception as e:
                     logger.error(f"[generate_music] Failed to save audio file: {e}")
                     audio_path = ""  # Fallback to empty path
