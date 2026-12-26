@@ -124,8 +124,8 @@ class ExportDegradedTests(unittest.TestCase):
 class GradioExportDegradedTests(unittest.TestCase):
     """Tests saved-format metadata in Gradio sidecars."""
 
-    def test_degraded_export_sidecar_records_wav(self) -> None:
-        """A degraded MP3 export records WAV in the JSON sidecar."""
+    def _generation_kwargs(self) -> dict[str, Any]:
+        """Return shared arguments for the Gradio generator."""
         generate = generation_progress.generate_with_progress
         kwargs = {
             name: False if name.startswith(("auto_", "think", "use_", "allow_", "is_")) else 0
@@ -141,6 +141,11 @@ class GradioExportDegradedTests(unittest.TestCase):
             text2music_audio_code_string="", repainting_start=0.0, repainting_end=-1,
             progress=lambda *a, **k: None,
         )
+        return kwargs
+
+    def test_degraded_export_sidecar_records_wav(self) -> None:
+        """A degraded MP3 export records WAV in the JSON sidecar."""
+        generate = generation_progress.generate_with_progress
         result = SimpleNamespace(
             success=True, status_message="ok", extra_outputs={},
             audios=[{"key": "k1", "tensor": torch.zeros(2, 4800), "sample_rate": 48000,
@@ -152,11 +157,35 @@ class GradioExportDegradedTests(unittest.TestCase):
                  patch.object(generation_progress, "save_audio", side_effect=AudioExportDegradedError(
                      "ffmpeg missing", fallback_path, "mp3")), \
                  patch.object(generation_progress, "DEFAULT_RESULTS_DIR", temp_dir):
-                list(generate(**kwargs))
-            sidecars = list(Path(temp_dir).rglob("k1.json"))
+                list(generate(**self._generation_kwargs()))
+            sidecars = list(Path(temp_dir).rglob("fallback.json"))
             self.assertEqual(len(sidecars), 1)
             with sidecars[0].open(encoding="utf-8") as f:
                 self.assertEqual(json.load(f)["audio_format"], "wav")
+
+    def test_fallback_name_collision_keeps_separate_sidecars(self) -> None:
+        """Fallback WAV collisions preserve both samples' metadata."""
+        generate = generation_progress.generate_with_progress
+        clock = MagicMock()
+        clock.time.return_value = 1000.0
+        with tempfile.TemporaryDirectory() as temp_dir:
+            paths = []
+            with patch.object(generation_progress, "DEFAULT_RESULTS_DIR", temp_dir), \
+                 patch.object(generation_progress, "time_module", clock), \
+                 patch("acestep.audio_utils.subprocess.run", side_effect=FileNotFoundError):
+                for seed in (1, 2):
+                    result = SimpleNamespace(
+                        success=True, status_message="ok", extra_outputs={},
+                        audios=[{"key": "k1", "tensor": torch.zeros(2, 4800),
+                                 "sample_rate": 48000, "params": {"seed": seed}}],
+                    )
+                    with patch.object(generation_progress, "generate_music", return_value=result):
+                        paths.append(list(generate(**self._generation_kwargs()))[-1][8])
+            self.assertNotEqual(paths[0][0], paths[1][0])
+            for seed, (audio_path, json_path) in zip((1, 2), paths):
+                self.assertEqual(Path(audio_path).stem, Path(json_path).stem)
+                with open(json_path, encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["seed"], seed)
 
 
 if __name__ == "__main__":
