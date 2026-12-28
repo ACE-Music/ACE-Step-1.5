@@ -188,6 +188,35 @@ For AMD GPUs, ROCm support in WSL2 is limited. Consider:
 - Running on native Linux
 - Using Windows with `start_gradio_ui_rocm.bat` / `start_api_server_rocm.bat`
 
+### Issue 6: NaN / Silent Flat Audio on Pre-Ampere NVIDIA GPUs
+
+**Symptoms:**
+- Pre-Ampere NVIDIA GPU (GTX 16-series, RTX 20-series, compute capability < 8.0)
+- Generated audio is silent or flat (DC offset) even though the job reports success
+- Log shows `[Normalization] Audio 0 BEFORE: Peak=nan`
+- Or a generation error: `Generation produced NaN or Inf latents`
+
+**Explanation:**
+
+On pre-Ampere GPUs (no bfloat16 support) the default compute dtype is `float16`. During VAE decoding, float16 can overflow and produce NaN latents, which then become silent/flat audio. The job still reports `succeeded`, so check the log for `Peak=nan`.
+
+**Solution:**
+
+```bash
+# Force float32 compute dtype (DiT + VAE) on pre-Ampere GPUs
+ACESTEP_DTYPE=float32
+
+# Recommended companion for low-VRAM pre-Ampere cards
+ACESTEP_QUANTIZATION=int8_weight_only
+ACESTEP_OFFLOAD_DIT_TO_CPU=true
+```
+
+Verify with:
+```bash
+python -c "import torch; print(torch.cuda.get_device_capability())"
+# If the first number is less than 8 (e.g., (7, 5) for Turing), use ACESTEP_DTYPE=float32
+```
+
 ## GPU-Specific Configuration
 
 ### RX 9070 XT (RDNA3)
@@ -261,6 +290,8 @@ If none of the above solutions work:
 |----------|---------|---------|
 | `MAX_CUDA_VRAM` | Override detected VRAM for tier simulation (also enforces hard VRAM cap via `set_per_process_memory_fraction`) | `8` (simulate 8GB GPU) |
 | `ACESTEP_VAE_ON_CPU` | Force VAE decode on CPU to save VRAM | `1` (enable) |
+| `ACESTEP_QUANTIZATION` | torchao DiT weight quantization | `int8_weight_only` (default on <= 4GB GPUs) / `fp8_weight_only` / `w8a8_dynamic` |
+| `ACESTEP_DTYPE` | DiT/VAE compute dtype on CUDA | `float32` (required on pre-Ampere with float16 NaN issues) / `float16` / `bfloat16` |
 
 > **Note on `MAX_CUDA_VRAM`**: When set, this variable not only changes the tier detection logic but also calls `torch.cuda.set_per_process_memory_fraction()` to enforce a hard VRAM limit. This means OOM errors during simulation are realistic and reflect actual behavior on GPUs with that amount of VRAM. See [GPU_COMPATIBILITY.md](GPU_COMPATIBILITY.md) for the full tier table.
 

@@ -104,6 +104,10 @@ def initialize_models_for_request(
     use_flash_attention = env_bool("ACESTEP_USE_FLASH_ATTENTION", True)
     offload_dit_to_cpu = env_bool("ACESTEP_OFFLOAD_DIT_TO_CPU", False)
     compile_model = env_bool("ACESTEP_COMPILE_MODEL", False)
+    quantization = os.getenv(
+        "ACESTEP_QUANTIZATION",
+        "int8_weight_only" if getattr(gpu_config, "quantization_default", False) else "",
+    ) or None
     device = os.getenv("ACESTEP_DEVICE", "auto")
 
     ensure_model_downloaded(target_model, checkpoint_dir)
@@ -117,6 +121,7 @@ def initialize_models_for_request(
         compile_model=compile_model,
         offload_to_cpu=offload_to_cpu,
         offload_dit_to_cpu=offload_dit_to_cpu,
+        quantization=quantization,
     )
     if not ok:
         setattr(app_state, error_attr, status_msg)

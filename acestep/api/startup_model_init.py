@@ -60,6 +60,10 @@ def do_model_initialization(
 
     offload_dit_to_cpu = env_bool("ACESTEP_OFFLOAD_DIT_TO_CPU", False)
     compile_model = env_bool("ACESTEP_COMPILE_MODEL", False)
+    quantization = os.getenv(
+        "ACESTEP_QUANTIZATION",
+        "int8_weight_only" if getattr(gpu_config, "quantization_default", False) else "",
+    ) or None
 
     checkpoint_dir = os.path.join(project_root, "checkpoints")
     os.makedirs(checkpoint_dir, exist_ok=True)
@@ -83,6 +87,7 @@ def do_model_initialization(
         device=device,
         use_flash_attention=use_flash_attention,
         compile_model=compile_model,
+        quantization=quantization,
         offload_to_cpu=offload_to_cpu,
         offload_dit_to_cpu=offload_dit_to_cpu,
     )
@@ -101,6 +106,7 @@ def do_model_initialization(
         "device": device,
         "use_flash_attention": use_flash_attention,
         "compile_model": compile_model,
+        "quantization": quantization,
         "offload_to_cpu": offload_to_cpu,
         "offload_dit_to_cpu": offload_dit_to_cpu,
     }
@@ -123,6 +129,7 @@ def do_model_initialization(
                 device=device,
                 use_flash_attention=use_flash_attention,
                 compile_model=compile_model,
+                quantization=quantization,
                 offload_to_cpu=offload_to_cpu,
                 offload_dit_to_cpu=offload_dit_to_cpu,
             )
@@ -150,6 +157,7 @@ def do_model_initialization(
                 device=device,
                 use_flash_attention=use_flash_attention,
                 compile_model=compile_model,
+                quantization=quantization,
                 offload_to_cpu=offload_to_cpu,
                 offload_dit_to_cpu=offload_dit_to_cpu,
             )

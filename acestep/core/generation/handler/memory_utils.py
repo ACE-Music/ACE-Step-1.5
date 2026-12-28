@@ -204,6 +204,13 @@ class MemoryUtilsMixin:
                 # On ROCm, defer to self.dtype which is already set to a safe
                 # value (float32 by default, or ACESTEP_ROCM_DTYPE override).
                 return getattr(self, "dtype", torch.float32)
+            # On standard CUDA, defer to the orchestrator-resolved dtype so the
+            # ACESTEP_DTYPE override (e.g. float32 on pre-Ampere cards) applies
+            # to the VAE too.  Fall back to the legacy hardware default only
+            # when the host does not expose a dtype.
+            host_dtype = getattr(self, "dtype", None)
+            if isinstance(host_dtype, torch.dtype):
+                return host_dtype
             if cuda_supports_bfloat16(_cuda_device_index(target_device)):
                 return torch.bfloat16
             return torch.float16

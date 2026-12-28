@@ -98,6 +98,81 @@ class ModelInitServiceTests(unittest.TestCase):
         self.assertEqual("acestep-v15-base", result["loaded_model"])
         self.assertIsNone(result["loaded_lm_model"])
 
+    def test_lazy_init_passes_quantization_from_env(self):
+        """Lazy /v1/init path must honor ACESTEP_QUANTIZATION (env) on initialize_service."""
+
+        captured = {}
+
+        class _RecordingHandler(_FakeHandler):
+            def initialize_service(self, **kwargs):
+                captured.update(kwargs)
+                return "ok", True
+
+        state = SimpleNamespace(
+            handler=_RecordingHandler(),
+            llm_handler=_FakeLlm(),
+            _llm_init_lock=threading.Lock(),
+            _config_path="",
+        )
+        with mock.patch("acestep.api.http.model_init_service.os.makedirs"):
+            with mock.patch.dict(
+                "os.environ",
+                {"ACESTEP_QUANTIZATION": "int8_weight_only"},
+                clear=False,
+            ):
+                initialize_models_for_request(
+                    app_state=state,
+                    model_name="acestep-v15-base",
+                    init_llm=False,
+                    requested_lm_model_path=None,
+                    get_project_root=lambda: "/tmp/non-existent",
+                    get_model_name=lambda p: str(p).split("/")[-1].split("\\")[-1],
+                    ensure_model_downloaded=lambda *_: "",
+                    env_bool=lambda *_: False,
+                )
+
+        self.assertEqual("int8_weight_only", captured.get("quantization"))
+
+    def test_lazy_init_defaults_quantization_to_tier_default_when_env_unset(self):
+        """With no env var, quantization should fall back to the GPU-tier default."""
+
+        captured = {}
+
+        class _RecordingHandler(_FakeHandler):
+            def initialize_service(self, **kwargs):
+                captured.update(kwargs)
+                return "ok", True
+
+        state = SimpleNamespace(
+            handler=_RecordingHandler(),
+            llm_handler=_FakeLlm(),
+            _llm_init_lock=threading.Lock(),
+            _config_path="",
+        )
+
+        class _FakeGpuConfig:
+            gpu_memory_gb = 3.64
+            quantization_default = True
+
+        with mock.patch("acestep.api.http.model_init_service.os.makedirs"):
+            with mock.patch.dict("os.environ", {}, clear=False):
+                with mock.patch(
+                    "acestep.api.http.model_init_service.get_gpu_config",
+                    return_value=_FakeGpuConfig(),
+                ):
+                    initialize_models_for_request(
+                        app_state=state,
+                        model_name="acestep-v15-base",
+                        init_llm=False,
+                        requested_lm_model_path=None,
+                        get_project_root=lambda: "/tmp/non-existent",
+                        get_model_name=lambda p: str(p).split("/")[-1].split("\\")[-1],
+                        ensure_model_downloaded=lambda *_: "",
+                        env_bool=lambda *_: False,
+                    )
+
+        self.assertEqual("int8_weight_only", captured.get("quantization"))
+
     def test_lm_init_failure_sets_state_and_raises(self):
         """LLM init failure should update state flags and raise RuntimeError."""
 

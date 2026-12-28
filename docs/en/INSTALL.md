@@ -550,6 +550,8 @@ cp .env.example .env   # Copy and edit
 | `ACESTEP_LM_MODEL_PATH` | model name | LM model path |
 | `ACESTEP_DOWNLOAD_SOURCE` | `auto` / `huggingface` / `modelscope` | Download source |
 | `ACESTEP_API_KEY` | string | API authentication key |
+| `ACESTEP_QUANTIZATION` | `int8_weight_only` / `fp8_weight_only` / `w8a8_dynamic` | torchao weight quantization for the DiT; defaults to `int8_weight_only` on tier-1 (<= 4GB) GPUs |
+| `ACESTEP_DTYPE` | `float32` / `float16` / `bfloat16` | DiT/VAE compute dtype override on standard CUDA devices (see below) |
 | `PORT` | number | Server port (default: 7860) |
 | `SERVER_NAME` | IP address | Server host (default: 127.0.0.1) |
 | `LANGUAGE` | `en` / `zh` / `he` / `ja` | UI language (default: en) |
@@ -576,7 +578,25 @@ ACESTEP_LM_MODEL_PATH=acestep-5Hz-lm-0.6B
 
 # Force disable LLM for faster generation
 ACESTEP_INIT_LLM=false
+
+# Low-VRAM (<= 4GB) GPU with int8 quantization and float32 compute
+ACESTEP_QUANTIZATION=int8_weight_only
+ACESTEP_DTYPE=float32
+ACESTEP_OFFLOAD_DIT_TO_CPU=true
 ```
+
+### Compute Dtype (`ACESTEP_DTYPE`)
+
+Controls the DiT and VAE compute dtype on standard (non-ROCm) CUDA devices.
+
+| Value | Behavior |
+|-------|----------|
+| *(unset)* | Hardware default: `bfloat16` on Ampere+ (CC >= 8.0), `float16` on pre-Ampere |
+| `float32` | Full float32 compute; required on pre-Ampere GPUs (e.g. GTX 16-series) where float16 can overflow and produce NaN/Inf latents |
+| `float16` | Force float16 (e.g. when the model was trained in float16) |
+| `bfloat16` | Force bfloat16 on bf16-capable devices |
+
+Relates to `ACESTEP_ROCM_DTYPE` (ROCm-only) and the pre-Ampere eager-attention fallback.
 
 ---
 
