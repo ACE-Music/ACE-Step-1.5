@@ -10,6 +10,7 @@ from acestep.gpu_config import (
     get_gpu_config,
     set_global_gpu_config,
 )
+from acestep.api.quantization_policy import resolve_quantization
 from acestep.api.startup_llm_init import initialize_llm_at_startup
 
 
@@ -60,6 +61,7 @@ def do_model_initialization(
 
     offload_dit_to_cpu = env_bool("ACESTEP_OFFLOAD_DIT_TO_CPU", False)
     compile_model = env_bool("ACESTEP_COMPILE_MODEL", False)
+    quantization = resolve_quantization(gpu_config)
 
     checkpoint_dir = os.path.join(project_root, "checkpoints")
     os.makedirs(checkpoint_dir, exist_ok=True)
@@ -83,6 +85,7 @@ def do_model_initialization(
         device=device,
         use_flash_attention=use_flash_attention,
         compile_model=compile_model,
+        quantization=quantization,
         offload_to_cpu=offload_to_cpu,
         offload_dit_to_cpu=offload_dit_to_cpu,
     )
@@ -101,6 +104,7 @@ def do_model_initialization(
         "device": device,
         "use_flash_attention": use_flash_attention,
         "compile_model": compile_model,
+        "quantization": quantization,
         "offload_to_cpu": offload_to_cpu,
         "offload_dit_to_cpu": offload_dit_to_cpu,
     }
@@ -123,6 +127,7 @@ def do_model_initialization(
                 device=device,
                 use_flash_attention=use_flash_attention,
                 compile_model=compile_model,
+                quantization=quantization,
                 offload_to_cpu=offload_to_cpu,
                 offload_dit_to_cpu=offload_dit_to_cpu,
             )
@@ -150,6 +155,7 @@ def do_model_initialization(
                 device=device,
                 use_flash_attention=use_flash_attention,
                 compile_model=compile_model,
+                quantization=quantization,
                 offload_to_cpu=offload_to_cpu,
                 offload_dit_to_cpu=offload_dit_to_cpu,
             )

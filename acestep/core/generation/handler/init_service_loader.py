@@ -14,6 +14,15 @@ from .init_service_loader_components import InitServiceLoaderComponentsMixin
 class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
     """Helpers for heavy model component loading."""
 
+    def _cuda_device_index(self, device: str) -> Optional[int]:
+        """Return the CUDA device index parsed from a device identifier, if any."""
+        if device.startswith("cuda:"):
+            try:
+                return int(device.split(":", 1)[1])
+            except ValueError:
+                return None
+        return None
+
     def _cuda_supports_bool_argsort(self) -> bool:
         """Return whether CUDA argsort supports bool tensors on the active device."""
         if not torch.cuda.is_available():
@@ -98,16 +107,8 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
 
         quant_config = self._build_quantization_config(quantization)
         def _dit_filter_fn(module, fqn):
-            """Keep only decoder-side DiT linear layers and exclude tokenizers."""
-            if not _is_linear(module, fqn):
-                return False
-            parts = fqn.split(".")
-            if not parts or parts[0] != "decoder":
-                return False
-            for part in parts:
-                if part in ("tokenizer", "detokenizer"):
-                    return False
-            return True
+            """Quantize all linear layers so the full model fits tier-1 VRAM in float32."""
+            return _is_linear(module, fqn)
 
         quantize_(self.model, quant_config, filter_fn=_dit_filter_fn)
         logger.info(f"[initialize_service] DiT quantized with: {quantization}")
@@ -141,18 +142,35 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
                     exc,
                 )
 
-        if use_flash_attention and self.is_flash_attention_available(device):
+        # FlashAttention kernels only support float16/bfloat16; float32 must use
+        # the SDPA path. Without this gate, a float32 forward would fail at
+        # generation time after a successful initialization.
+        flash_attn_supported_dtype = getattr(self, "dtype", None) in (
+            torch.float16,
+            torch.bfloat16,
+        )
+        if use_flash_attention and flash_attn_supported_dtype and self.is_flash_attention_available(device):
             attn_implementation = "flash_attention_2"
-        elif device == "cuda" and not gpu_config.cuda_supports_bfloat16():
-            # Pre-Ampere GPUs (compute capability < 8.0) run in float16 which
-            # can overflow in SDPA's fused softmax with longer sequences,
-            # producing NaN/Inf latents (see issues #924, #927).  Eager
-            # attention upcasts to float32 for softmax, avoiding the overflow.
-            logger.info(
-                "[initialize_service] Pre-Ampere CUDA detected: using eager "
-                "attention for float16 numerical stability."
-            )
-            attn_implementation = "eager"
+        elif device.split(":", 1)[0] == "cuda" and not gpu_config.cuda_supports_bfloat16(
+            self._cuda_device_index(device)
+        ):
+            if getattr(self, "dtype", None) == torch.float32:
+                # float32 doesn't need eager attention workaround — SDPA is stable.
+                logger.info(
+                    "[initialize_service] float32 detected on Pre-Ampere CUDA: "
+                    "using SDPA (eager attention not needed for float32)."
+                )
+                attn_implementation = "sdpa"
+            else:
+                # Pre-Ampere GPUs (compute capability < 8.0) in float16 can overflow
+                # in SDPA's fused softmax with longer sequences, producing NaN/Inf
+                # latents (see issues #924, #927).  Eager attention upcasts to
+                # float32 for softmax, avoiding the overflow.
+                logger.info(
+                    "[initialize_service] Pre-Ampere CUDA detected: using eager "
+                    "attention for float16 numerical stability."
+                )
+                attn_implementation = "eager"
         else:
             if use_flash_attention:
                 logger.warning(

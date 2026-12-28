@@ -203,6 +203,108 @@ class StartupModelInitTests(unittest.TestCase):
         mock_initialize_llm_at_startup.assert_not_called()
         self.assertEqual("boom", app.state._init_error)
 
+    @patch("acestep.api.startup_model_init.initialize_llm_at_startup")
+    @patch("acestep.api.startup_model_init.set_global_gpu_config")
+    @patch("acestep.api.startup_model_init.get_gpu_config")
+    def test_initialize_models_at_startup_passes_quantization_env(
+        self,
+        mock_get_gpu_config: MagicMock,
+        _mock_set_global_gpu_config: MagicMock,
+        mock_initialize_llm_at_startup: MagicMock,
+    ) -> None:
+        """Helper should forward ACESTEP_QUANTIZATION to initialize_service."""
+
+        app = SimpleNamespace(
+            state=SimpleNamespace(
+                _initialized=False,
+                _init_error=None,
+                _llm_initialized=False,
+                _llm_init_error=None,
+                _llm_lazy_load_disabled=False,
+            )
+        )
+        handler = MagicMock()
+        handler.initialize_service.return_value = ("ok", True)
+        mock_get_gpu_config.return_value = _gpu_config()
+
+        def _env_bool(name: str, default: bool) -> bool:
+            return False if name == "ACESTEP_NO_INIT" else default
+
+        with patch.dict(
+            os.environ,
+            {"ACESTEP_QUANTIZATION": "w8a8_dynamic"},
+            clear=True,
+        ):
+            initialize_models_at_startup(
+                app=app,
+                handler=handler,
+                llm_handler=MagicMock(),
+                handler2=None,
+                handler3=None,
+                config_path2="",
+                config_path3="",
+                get_project_root=MagicMock(return_value="k:/repo"),
+                get_model_name=MagicMock(return_value="acestep-v15-turbo"),
+                ensure_model_downloaded=MagicMock(),
+                env_bool=_env_bool,
+            )
+
+        handler.initialize_service.assert_called_once()
+        self.assertEqual(
+            "w8a8_dynamic",
+            handler.initialize_service.call_args.kwargs.get("quantization"),
+        )
+
+    @patch("acestep.api.startup_model_init.initialize_llm_at_startup")
+    @patch("acestep.api.startup_model_init.set_global_gpu_config")
+    @patch("acestep.api.startup_model_init.get_gpu_config")
+    def test_initialize_models_at_startup_applies_quantization_default(
+        self,
+        mock_get_gpu_config: MagicMock,
+        _mock_set_global_gpu_config: MagicMock,
+        mock_initialize_llm_at_startup: MagicMock,
+    ) -> None:
+        """Tier default enables int8 quantization when the env var is unset."""
+
+        app = SimpleNamespace(
+            state=SimpleNamespace(
+                _initialized=False,
+                _init_error=None,
+                _llm_initialized=False,
+                _llm_init_error=None,
+                _llm_lazy_load_disabled=False,
+            )
+        )
+        handler = MagicMock()
+        handler.initialize_service.return_value = ("ok", True)
+        mock_get_gpu_config.return_value = _gpu_config()
+        mock_get_gpu_config.return_value.quantization_default = True
+
+        def _env_bool(name: str, default: bool) -> bool:
+            return False if name == "ACESTEP_NO_INIT" else default
+
+        with patch.dict(os.environ, {}, clear=True):
+            with patch("torch.cuda.is_available", return_value=True):
+                initialize_models_at_startup(
+                    app=app,
+                    handler=handler,
+                    llm_handler=MagicMock(),
+                    handler2=None,
+                    handler3=None,
+                    config_path2="",
+                    config_path3="",
+                    get_project_root=MagicMock(return_value="k:/repo"),
+                    get_model_name=MagicMock(return_value="acestep-v15-turbo"),
+                    ensure_model_downloaded=MagicMock(),
+                    env_bool=_env_bool,
+                )
+
+        handler.initialize_service.assert_called_once()
+        self.assertEqual(
+            "int8_weight_only",
+            handler.initialize_service.call_args.kwargs.get("quantization"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

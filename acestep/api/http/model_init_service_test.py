@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from acestep.api.http.model_init_service import initialize_models_for_request
+from acestep.api.quantization_policy import resolve_quantization
 
 
 class _FakeHandler:
@@ -97,6 +98,86 @@ class ModelInitServiceTests(unittest.TestCase):
 
         self.assertEqual("acestep-v15-base", result["loaded_model"])
         self.assertIsNone(result["loaded_lm_model"])
+
+    def test_lazy_init_passes_quantization_from_env(self):
+        """Lazy /v1/init path must honor ACESTEP_QUANTIZATION (env) on initialize_service."""
+
+        captured = {}
+
+        class _RecordingHandler(_FakeHandler):
+            def initialize_service(self, **kwargs):
+                captured.update(kwargs)
+                return "ok", True
+
+        state = SimpleNamespace(
+            handler=_RecordingHandler(),
+            llm_handler=_FakeLlm(),
+            _llm_init_lock=threading.Lock(),
+            _config_path="",
+        )
+        with mock.patch("acestep.api.http.model_init_service.os.makedirs"):
+            with mock.patch.dict(
+                "os.environ",
+                {"ACESTEP_QUANTIZATION": "int8_weight_only"},
+                clear=True,
+            ):
+                initialize_models_for_request(
+                    app_state=state,
+                    model_name="acestep-v15-base",
+                    init_llm=False,
+                    requested_lm_model_path=None,
+                    get_project_root=lambda: "/tmp/non-existent",
+                    get_model_name=lambda p: str(p).split("/")[-1].split("\\")[-1],
+                    ensure_model_downloaded=lambda *_: "",
+                    env_bool=lambda *_: False,
+                )
+
+        self.assertEqual("int8_weight_only", captured.get("quantization"))
+
+    def test_lazy_init_defaults_quantization_to_tier_default_when_env_unset(self):
+        """With no env var, quantization should fall back to the GPU-tier default."""
+
+        captured = {}
+
+        class _RecordingHandler(_FakeHandler):
+            def initialize_service(self, **kwargs):
+                captured.update(kwargs)
+                return "ok", True
+
+        state = SimpleNamespace(
+            handler=_RecordingHandler(),
+            llm_handler=_FakeLlm(),
+            _llm_init_lock=threading.Lock(),
+            _config_path="",
+        )
+
+        class _FakeGpuConfig:
+            gpu_memory_gb = 3.64
+            quantization_default = True
+
+        with mock.patch("acestep.api.http.model_init_service.os.makedirs"):
+            with mock.patch.dict(
+                "os.environ",
+                {"ACESTEP_DEVICE": "cuda"},
+                clear=True,
+            ):
+                with mock.patch(
+                    "acestep.api.http.model_init_service.get_gpu_config",
+                    return_value=_FakeGpuConfig(),
+                ):
+                    with mock.patch("torch.cuda.is_available", return_value=True):
+                        initialize_models_for_request(
+                            app_state=state,
+                            model_name="acestep-v15-base",
+                            init_llm=False,
+                            requested_lm_model_path=None,
+                            get_project_root=lambda: "/tmp/non-existent",
+                            get_model_name=lambda p: str(p).split("/")[-1].split("\\")[-1],
+                            ensure_model_downloaded=lambda *_: "",
+                            env_bool=lambda *_: False,
+                        )
+
+        self.assertEqual("int8_weight_only", captured.get("quantization"))
 
     def test_lm_init_failure_sets_state_and_raises(self):
         """LLM init failure should update state flags and raise RuntimeError."""
@@ -311,6 +392,58 @@ class ModelInitServiceTests(unittest.TestCase):
 
         self.assertEqual("acestep-v15-base", result["loaded_model"])
         self.assertEqual("pt", llm.initialize.call_args.kwargs["backend"])
+
+
+class QuantizationPolicyTests(unittest.TestCase):
+    """Unit tests for the shared quantization policy helper."""
+
+    def test_unset_env_uses_tier_default_when_enabled(self):
+        """It enables int8 from the tier default when the env var is unset on CUDA."""
+        config = SimpleNamespace(quantization_default=True)
+        with mock.patch.dict("os.environ", {}, clear=True):
+            with mock.patch("torch.cuda.is_available", return_value=True):
+                self.assertEqual("int8_weight_only", resolve_quantization(config))
+
+    def test_unset_env_disables_when_tier_default_is_false(self):
+        """It returns None when the env var is unset and the tier disables it."""
+        config = SimpleNamespace(quantization_default=False)
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(resolve_quantization(config))
+
+    def test_unset_env_default_disabled_on_cpu_only_host(self):
+        """It does not apply the tier default on CPU-only hosts (no VRAM to save)."""
+        config = SimpleNamespace(quantization_default=True)
+        with mock.patch.dict("os.environ", {"ACESTEP_DEVICE": "cpu"}, clear=True):
+            with mock.patch("torch.cuda.is_available", return_value=False):
+                self.assertIsNone(resolve_quantization(config))
+
+    def test_explicit_env_applies_even_on_cpu_only_host(self):
+        """It honors an explicit ACESTEP_QUANTIZATION even without CUDA."""
+        config = SimpleNamespace(quantization_default=True)
+        with mock.patch.dict(
+            "os.environ",
+            {"ACESTEP_DEVICE": "cpu", "ACESTEP_QUANTIZATION": "int8_weight_only"},
+            clear=True,
+        ):
+            with mock.patch("torch.cuda.is_available", return_value=False):
+                self.assertEqual("int8_weight_only", resolve_quantization(config))
+
+    def test_none_null_and_blank_env_aliases_disable_quantization(self):
+        """It treats 'none', 'null' and blank values as disabled."""
+        config = SimpleNamespace(quantization_default=True)
+        for value in ("none", "null", "", "  "):
+            with self.subTest(value=value), mock.patch.dict(
+                "os.environ", {"ACESTEP_QUANTIZATION": value}, clear=True,
+            ):
+                self.assertIsNone(resolve_quantization(config))
+
+    def test_recognized_value_passthrough(self):
+        """It passes through a recognized quantization mode."""
+        config = SimpleNamespace(quantization_default=True)
+        with mock.patch.dict(
+            "os.environ", {"ACESTEP_QUANTIZATION": "w8a8_dynamic"}, clear=True,
+        ):
+            self.assertEqual("w8a8_dynamic", resolve_quantization(config))
 
 
 if __name__ == "__main__":

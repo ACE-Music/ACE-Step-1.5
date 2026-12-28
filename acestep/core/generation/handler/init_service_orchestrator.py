@@ -17,9 +17,24 @@ _ROCM_DTYPE_MAP = {
 }
 
 
-def _cuda_supports_bfloat16() -> bool:
-    """Return whether the active CUDA device supports native bfloat16 kernels."""
-    return gpu_config.cuda_supports_bfloat16()
+def _cuda_device_index(device: str) -> Optional[int]:
+    """Return the CUDA device index parsed from a device identifier, if any."""
+    if device.startswith("cuda:"):
+        try:
+            return int(device.split(":", 1)[1])
+        except ValueError:
+            return None
+    return None
+
+
+def _cuda_supports_bfloat16(device_index: Optional[int] = None) -> bool:
+    """Return whether a CUDA device supports native bfloat16 kernels.
+
+    Args:
+        device_index: Index of the target CUDA device; the current device is
+            probed when ``None``.
+    """
+    return gpu_config.cuda_supports_bfloat16(device_index)
 
 
 def _resolve_rocm_dtype() -> torch.dtype:
@@ -82,14 +97,22 @@ class InitServiceOrchestratorMixin:
                 quantization=quantization,
             )
             self.compiled = normalized_compile
-            if resolved_device == "cuda" and gpu_config.is_rocm_available():
+            if resolved_device.split(":", 1)[0] == "cuda" and gpu_config.is_rocm_available():
                 self.dtype = _resolve_rocm_dtype()
                 logger.info(
                     f"[initialize_service] ROCm/HIP device detected: using dtype={self.dtype} "
                     "(set ACESTEP_ROCM_DTYPE=bfloat16 or float16 to override)"
                 )
-            elif resolved_device == "cuda":
-                if gpu_config.cuda_supports_bfloat16():
+            elif resolved_device.split(":", 1)[0] == "cuda":
+                # Check manual dtype override from environment first.
+                env_dtype_str = os.environ.get("ACESTEP_DTYPE", "").strip().lower()
+                if env_dtype_str in ("float32", "float16", "bfloat16"):
+                    self.dtype = getattr(torch, env_dtype_str)
+                    logger.info(
+                        f"[initialize_service] ACESTEP_DTYPE={env_dtype_str} override: "
+                        f"using dtype={self.dtype}."
+                    )
+                elif _cuda_supports_bfloat16(_cuda_device_index(resolved_device)):
                     self.dtype = torch.bfloat16
                 else:
                     self.dtype = torch.float16
