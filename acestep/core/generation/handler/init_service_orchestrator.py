@@ -82,13 +82,13 @@ class InitServiceOrchestratorMixin:
                 quantization=quantization,
             )
             self.compiled = normalized_compile
-            if resolved_device == "cuda" and gpu_config.is_rocm_available():
+            if resolved_device.split(":", 1)[0] == "cuda" and gpu_config.is_rocm_available():
                 self.dtype = _resolve_rocm_dtype()
                 logger.info(
                     f"[initialize_service] ROCm/HIP device detected: using dtype={self.dtype} "
                     "(set ACESTEP_ROCM_DTYPE=bfloat16 or float16 to override)"
                 )
-            elif resolved_device == "cuda":
+            elif resolved_device.split(":", 1)[0] == "cuda":
                 # Check manual dtype override from environment first.
                 env_dtype_str = os.environ.get("ACESTEP_DTYPE", "").strip().lower()
                 if env_dtype_str in ("float32", "float16", "bfloat16"):

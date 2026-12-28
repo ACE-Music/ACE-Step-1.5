@@ -966,7 +966,9 @@ class RocmDtypeTests(unittest.TestCase):
 
         with patch.object(GPU_CONFIG_MODULE, "is_cuda_available", return_value=True), \
                 patch.object(GPU_CONFIG_MODULE, "is_rocm_available", return_value=False), \
-                patch.object(GPU_CONFIG_MODULE, "cuda_supports_bfloat16", return_value=True):
+                patch.object(GPU_CONFIG_MODULE, "cuda_supports_bfloat16", return_value=True), \
+                patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("ACESTEP_DTYPE", None)
             with patch.object(host, "_ensure_models_present", return_value=None):
                 with patch.object(host, "_sync_model_code_if_needed"):
                     with patch.object(
@@ -1003,7 +1005,9 @@ class RocmDtypeTests(unittest.TestCase):
 
         with patch.object(GPU_CONFIG_MODULE, "is_cuda_available", return_value=True), \
                 patch.object(GPU_CONFIG_MODULE, "is_rocm_available", return_value=False), \
-                patch.object(GPU_CONFIG_MODULE, "cuda_supports_bfloat16", return_value=False):
+                patch.object(GPU_CONFIG_MODULE, "cuda_supports_bfloat16", return_value=False), \
+                patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("ACESTEP_DTYPE", None)
             with patch.object(host, "_ensure_models_present", return_value=None):
                 with patch.object(host, "_sync_model_code_if_needed"):
                     with patch.object(
@@ -1148,7 +1152,7 @@ class CudaDtypeOverrideTests(unittest.TestCase):
         host.dtype = torch.bfloat16
         return host
 
-    def _run_initialize(self, host, env_override: dict) -> bool:
+    def _run_initialize(self, host, env_override: dict, device: str = "cuda") -> bool:
         """Run initialize_service with mocked models and the given env override."""
         def _fake_load_main_model(**_kwargs):
             host.config = types.SimpleNamespace(_attn_implementation="sdpa")
@@ -1172,7 +1176,7 @@ class CudaDtypeOverrideTests(unittest.TestCase):
                 _, ok = host.initialize_service(
                     project_root="K:/fake_root",
                     config_path="acestep-v15-turbo",
-                    device="cuda",
+                    device=device,
                 )
             finally:
                 for p in reversed(patches):
@@ -1216,6 +1220,13 @@ class CudaDtypeOverrideTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(host.dtype, torch.bfloat16)
 
+    def test_acestep_dtype_float32_override_on_indexed_cuda_device(self):
+        """It applies ACESTEP_DTYPE=float32 to indexed CUDA devices (cuda:0)."""
+        host = self._make_cuda_host()
+        ok = self._run_initialize(host, {"ACESTEP_DTYPE": "float32"}, device="cuda:0")
+        self.assertTrue(ok)
+        self.assertEqual(host.dtype, torch.float32)
+
 
 class PreAmpereFloat32AttentionTests(unittest.TestCase):
     """Tests that float32 dtype uses SDPA (not eager) on Pre-Ampere CUDA."""
@@ -1226,7 +1237,13 @@ class PreAmpereFloat32AttentionTests(unittest.TestCase):
         host.dtype = dtype
         return host
 
-    def _run_load_main_model(self, host: _Host, selected_attn: list) -> None:
+    def _run_load_main_model(
+        self,
+        host: _Host,
+        selected_attn: list,
+        *,
+        flash_attn_available: bool = False,
+    ) -> None:
         """Run _load_main_model_from_checkpoint with all external dependencies mocked."""
 
         def _fake_from_pretrained(path, **kwargs):
@@ -1257,7 +1274,7 @@ class PreAmpereFloat32AttentionTests(unittest.TestCase):
                 patch.dict("sys.modules", {"transformers": fake_transformers}), \
                 patch("torch.load", return_value=_ChainableMock()):
             mock_gc.cuda_supports_bfloat16.return_value = False
-            host.is_flash_attention_available = Mock(return_value=False)
+            host.is_flash_attention_available = Mock(return_value=flash_attn_available)
             host.offload_to_cpu = False
             host.offload_dit_to_cpu = False
             host.compiled = False
@@ -1266,10 +1283,27 @@ class PreAmpereFloat32AttentionTests(unittest.TestCase):
             host._load_main_model_from_checkpoint(
                 model_checkpoint_path="/fake/path",
                 device="cuda",
-                use_flash_attention=False,
+                use_flash_attention=True,
                 compile_model=False,
                 quantization=None,
             )
+
+    def test_flash_attention_skipped_for_float32_dtype(self):
+        """It falls back to SDPA when dtype=float32 even if FlashAttention is available."""
+        host = self._make_host_with_dtype(torch.float32)
+        selected_attn = []
+        self._run_load_main_model(host, selected_attn, flash_attn_available=True)
+        self.assertTrue(len(selected_attn) > 0, "Expected at least one from_pretrained call")
+        self.assertNotEqual(selected_attn[0], "flash_attention_2")
+        self.assertEqual(selected_attn[0], "sdpa")
+
+    def test_flash_attention_used_for_float16_dtype(self):
+        """It keeps FlashAttention for float16 dtype when available."""
+        host = self._make_host_with_dtype(torch.float16)
+        selected_attn = []
+        self._run_load_main_model(host, selected_attn, flash_attn_available=True)
+        self.assertTrue(len(selected_attn) > 0, "Expected at least one from_pretrained call")
+        self.assertEqual(selected_attn[0], "flash_attention_2")
 
     def test_pre_ampere_float32_selects_sdpa(self):
         """It selects SDPA when dtype=float32 on a Pre-Ampere CUDA device."""

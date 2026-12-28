@@ -133,7 +133,14 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
                     exc,
                 )
 
-        if use_flash_attention and self.is_flash_attention_available(device):
+        # FlashAttention kernels only support float16/bfloat16; float32 must use
+        # the SDPA path. Without this gate, a float32 forward would fail at
+        # generation time after a successful initialization.
+        flash_attn_supported_dtype = getattr(self, "dtype", None) in (
+            torch.float16,
+            torch.bfloat16,
+        )
+        if use_flash_attention and flash_attn_supported_dtype and self.is_flash_attention_available(device):
             attn_implementation = "flash_attention_2"
         elif device == "cuda" and not gpu_config.cuda_supports_bfloat16():
             if getattr(self, "dtype", None) == torch.float32:

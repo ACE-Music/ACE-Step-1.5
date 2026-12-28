@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from acestep.api.http.model_init_service import initialize_models_for_request
+from acestep.api.quantization_policy import resolve_quantization
 
 
 class _FakeHandler:
@@ -118,7 +119,7 @@ class ModelInitServiceTests(unittest.TestCase):
             with mock.patch.dict(
                 "os.environ",
                 {"ACESTEP_QUANTIZATION": "int8_weight_only"},
-                clear=False,
+                clear=True,
             ):
                 initialize_models_for_request(
                     app_state=state,
@@ -155,7 +156,11 @@ class ModelInitServiceTests(unittest.TestCase):
             quantization_default = True
 
         with mock.patch("acestep.api.http.model_init_service.os.makedirs"):
-            with mock.patch.dict("os.environ", {}, clear=False):
+            with mock.patch.dict(
+                "os.environ",
+                {"ACESTEP_DEVICE": "cuda"},
+                clear=True,
+            ):
                 with mock.patch(
                     "acestep.api.http.model_init_service.get_gpu_config",
                     return_value=_FakeGpuConfig(),
@@ -386,6 +391,58 @@ class ModelInitServiceTests(unittest.TestCase):
 
         self.assertEqual("acestep-v15-base", result["loaded_model"])
         self.assertEqual("pt", llm.initialize.call_args.kwargs["backend"])
+
+
+class QuantizationPolicyTests(unittest.TestCase):
+    """Unit tests for the shared quantization policy helper."""
+
+    def test_unset_env_uses_tier_default_when_enabled(self):
+        """It enables int8 from the tier default when the env var is unset on CUDA."""
+        config = SimpleNamespace(quantization_default=True)
+        with mock.patch.dict("os.environ", {}, clear=True):
+            with mock.patch("torch.cuda.is_available", return_value=True):
+                self.assertEqual("int8_weight_only", resolve_quantization(config))
+
+    def test_unset_env_disables_when_tier_default_is_false(self):
+        """It returns None when the env var is unset and the tier disables it."""
+        config = SimpleNamespace(quantization_default=False)
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(resolve_quantization(config))
+
+    def test_unset_env_default_disabled_on_cpu_only_host(self):
+        """It does not apply the tier default on CPU-only hosts (no VRAM to save)."""
+        config = SimpleNamespace(quantization_default=True)
+        with mock.patch.dict("os.environ", {"ACESTEP_DEVICE": "cpu"}, clear=True):
+            with mock.patch("torch.cuda.is_available", return_value=False):
+                self.assertIsNone(resolve_quantization(config))
+
+    def test_explicit_env_applies_even_on_cpu_only_host(self):
+        """It honors an explicit ACESTEP_QUANTIZATION even without CUDA."""
+        config = SimpleNamespace(quantization_default=True)
+        with mock.patch.dict(
+            "os.environ",
+            {"ACESTEP_DEVICE": "cpu", "ACESTEP_QUANTIZATION": "int8_weight_only"},
+            clear=True,
+        ):
+            with mock.patch("torch.cuda.is_available", return_value=False):
+                self.assertEqual("int8_weight_only", resolve_quantization(config))
+
+    def test_none_null_and_blank_env_aliases_disable_quantization(self):
+        """It treats 'none', 'null' and blank values as disabled."""
+        config = SimpleNamespace(quantization_default=True)
+        for value in ("none", "null", "", "  "):
+            with self.subTest(value=value), mock.patch.dict(
+                "os.environ", {"ACESTEP_QUANTIZATION": value}, clear=True,
+            ):
+                self.assertIsNone(resolve_quantization(config))
+
+    def test_recognized_value_passthrough(self):
+        """It passes through a recognized quantization mode."""
+        config = SimpleNamespace(quantization_default=True)
+        with mock.patch.dict(
+            "os.environ", {"ACESTEP_QUANTIZATION": "w8a8_dynamic"}, clear=True,
+        ):
+            self.assertEqual("w8a8_dynamic", resolve_quantization(config))
 
 
 if __name__ == "__main__":

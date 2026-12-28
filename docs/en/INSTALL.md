@@ -550,7 +550,7 @@ cp .env.example .env   # Copy and edit
 | `ACESTEP_LM_MODEL_PATH` | model name | LM model path |
 | `ACESTEP_DOWNLOAD_SOURCE` | `auto` / `huggingface` / `modelscope` | Download source |
 | `ACESTEP_API_KEY` | string | API authentication key |
-| `ACESTEP_QUANTIZATION` | `int8_weight_only` / `fp8_weight_only` / `w8a8_dynamic` | torchao weight quantization for the DiT; defaults to `int8_weight_only` on tier-1 (<= 4GB) GPUs |
+| `ACESTEP_QUANTIZATION` | `int8_weight_only` / `fp8_weight_only` / `w8a8_dynamic` / `none` | DiT weight quantization for the API server; defaults to `int8_weight_only` on tier-1 (<= 4GB) GPUs; `none` disables it. Gradio/CLI users use `--quantization` instead |
 | `ACESTEP_DTYPE` | `float32` / `float16` / `bfloat16` | DiT/VAE compute dtype override on standard CUDA devices (see below) |
 | `PORT` | number | Server port (default: 7860) |
 | `SERVER_NAME` | IP address | Server host (default: 127.0.0.1) |

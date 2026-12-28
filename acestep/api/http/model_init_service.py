@@ -10,6 +10,7 @@ from acestep.gpu_config import (
     get_gpu_config,
     resolve_lm_backend,
 )
+from acestep.api.quantization_policy import resolve_quantization
 
 
 def _resolve_slot(
@@ -104,10 +105,7 @@ def initialize_models_for_request(
     use_flash_attention = env_bool("ACESTEP_USE_FLASH_ATTENTION", True)
     offload_dit_to_cpu = env_bool("ACESTEP_OFFLOAD_DIT_TO_CPU", False)
     compile_model = env_bool("ACESTEP_COMPILE_MODEL", False)
-    quantization = os.getenv(
-        "ACESTEP_QUANTIZATION",
-        "int8_weight_only" if getattr(gpu_config, "quantization_default", False) else "",
-    ) or None
+    quantization = resolve_quantization(gpu_config)
     device = os.getenv("ACESTEP_DEVICE", "auto")
 
     ensure_model_downloaded(target_model, checkpoint_dir)

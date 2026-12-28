@@ -203,13 +203,21 @@ On pre-Ampere GPUs (no bfloat16 support) the default compute dtype is `float16`.
 **Solution:**
 
 ```bash
-# Force float32 compute dtype (DiT + VAE) on pre-Ampere GPUs
-ACESTEP_DTYPE=float32
+# Force float32 compute dtype (DiT + VAE) on pre-Ampere GPUs.
+# These settings must reach the ACE-Step process: export them in the shell
+# (as done by the launcher scripts) or place them in your .env file.
+export ACESTEP_DTYPE=float32
 
-# Recommended companion for low-VRAM pre-Ampere cards
-ACESTEP_QUANTIZATION=int8_weight_only
-ACESTEP_OFFLOAD_DIT_TO_CPU=true
+# Recommended companion for low-VRAM pre-Ampere cards.
+# NOTE: ACESTEP_QUANTIZATION and ACESTEP_OFFLOAD_DIT_TO_CPU are honored by the
+# API server only. For the Gradio/CLI launchers, use the equivalent flags
+# (e.g. --quantization int8_weight_only) or the UI controls instead.
+export ACESTEP_QUANTIZATION=int8_weight_only
+export ACESTEP_OFFLOAD_DIT_TO_CPU=true
 ```
+
+To disable quantization entirely on the API server (e.g. to keep LoRA adapter
+loading available), set `ACESTEP_QUANTIZATION=none`.
 
 Verify with:
 ```bash
