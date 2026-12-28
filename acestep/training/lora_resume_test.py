@@ -24,6 +24,7 @@ class _Decoder(nn.Module):
     """Minimal decoder with one LoRA target layer."""
 
     def __init__(self) -> None:
+        """Create the target layer."""
         super().__init__()
         self.q_proj = nn.Linear(8, 8)
 
@@ -36,6 +37,7 @@ class _FabricWrapper(nn.Module):
     """Stand-in for Fabric's module wrapper."""
 
     def __init__(self, module: nn.Module) -> None:
+        """Wrap module the way Fabric does."""
         super().__init__()
         self._forward_module = module
 
@@ -50,6 +52,7 @@ def _make_base_model() -> nn.Module:
 
 
 def _lora_config(rank: int = 2) -> LoRAConfig:
+    """Return a LoRA configuration that targets the decoder's only layer."""
     return LoRAConfig(r=rank, alpha=4, dropout=0.0, target_modules=["q_proj"])
 
 
@@ -83,6 +86,7 @@ class LoRAResumeTest(unittest.TestCase):
     """Checkpoints written by both trainers must be restored on resume."""
 
     def setUp(self) -> None:
+        """Create a checkpoint directory inside a temporary safe root."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = os.path.realpath(tmp.name)
@@ -92,11 +96,13 @@ class LoRAResumeTest(unittest.TestCase):
         self.addCleanup(root_patch.stop)
 
     def _assert_same_adapter(self, actual: dict, expected: dict) -> None:
+        """Assert that both adapters have the same tensors."""
         self.assertEqual(actual.keys(), expected.keys())
         for key, value in expected.items():
             torch.testing.assert_close(actual[key], value)
 
     def _resume_v2(self, run: SimpleNamespace) -> tuple | None:
+        """Run the V2 resume generator and return its result."""
         generator = resume_checkpoint(run.trainer, self.checkpoint, run.optimizer, run.scheduler)
         while True:
             try:
