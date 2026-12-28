@@ -873,38 +873,12 @@ class LoRATrainer:
                     optimizer=optimizer,
                     scheduler=scheduler,
                     device=self.module.device,
+                    decoder=self.module.model.decoder,
                 )
 
                 if checkpoint_info["adapter_path"]:
                     adapter_path = checkpoint_info["adapter_path"]
-                    adapter_weights_path = os.path.join(
-                        adapter_path, "adapter_model.safetensors"
-                    )
-                    if not os.path.exists(adapter_weights_path):
-                        adapter_weights_path = os.path.join(
-                            adapter_path, "adapter_model.bin"
-                        )
-
-                    if os.path.exists(adapter_weights_path):
-                        # Load adapter weights
-                        from safetensors.torch import load_file
-
-                        if adapter_weights_path.endswith(".safetensors"):
-                            state_dict = load_file(adapter_weights_path)
-                        else:
-                            state_dict = torch.load(
-                                adapter_weights_path,
-                                map_location=self.module.device,
-                                weights_only=True,
-                            )
-
-                        # Get the decoder (might be wrapped by Fabric)
-                        decoder = self.module.model.decoder
-                        if hasattr(decoder, "_forward_module"):
-                            decoder = decoder._forward_module
-
-                        decoder.load_state_dict(state_dict, strict=False)
-
+                    if checkpoint_info["loaded_adapter"]:
                         start_epoch = checkpoint_info["epoch"]
                         global_step = checkpoint_info["global_step"]
 

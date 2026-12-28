@@ -13,6 +13,7 @@ from torch.nn import Module
 
 from acestep.training.path_safety import safe_path
 from acestep.training.configs import LoRAConfig
+from acestep.training.lora_resume import load_adapter_weights
 
 try:
     from peft import PeftModel
@@ -153,6 +154,7 @@ def load_training_checkpoint(
     optimizer=None,
     scheduler=None,
     device: torch.device = None,
+    decoder: Optional[Module] = None,
 ) -> Dict[str, Any]:
     """Load training checkpoint.
 
@@ -163,12 +165,16 @@ def load_training_checkpoint(
         scheduler: Scheduler instance to load state into (optional).
             When provided, loads scheduler_state_dict from the checkpoint.
         device: Device to load tensors to
+        decoder: PEFT decoder to load the adapter weights into (optional).
+            Loaded before the optimizer and scheduler, so a checkpoint that does
+            not match the decoder raises without changing any of them.
 
     Returns:
         Dictionary with checkpoint info:
         - epoch: Saved epoch number
         - global_step: Saved global step
         - adapter_path: Path to adapter weights
+        - loaded_adapter: Whether adapter weights were loaded into decoder
         - loaded_optimizer: Whether optimizer state was loaded (True when optimizer param provided and state loaded)
         - loaded_scheduler: Whether scheduler state was loaded (True when scheduler param provided and state loaded)
     """
@@ -176,6 +182,7 @@ def load_training_checkpoint(
         "epoch": 0,
         "global_step": 0,
         "adapter_path": None,
+        "loaded_adapter": False,
         "loaded_optimizer": False,
         "loaded_scheduler": False,
     }
@@ -191,6 +198,11 @@ def load_training_checkpoint(
         result["adapter_path"] = adapter_path
     elif os.path.isdir(safe_dir):
         result["adapter_path"] = safe_dir
+
+    if decoder is not None and result["adapter_path"]:
+        result["loaded_adapter"] = load_adapter_weights(
+            decoder, result["adapter_path"], device
+        )
 
     state_path = os.path.join(safe_dir, "training_state.pt")
     if os.path.isfile(state_path):
