@@ -14,6 +14,15 @@ from .init_service_loader_components import InitServiceLoaderComponentsMixin
 class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
     """Helpers for heavy model component loading."""
 
+    def _cuda_device_index(self, device: str) -> Optional[int]:
+        """Return the CUDA device index parsed from a device identifier, if any."""
+        if device.startswith("cuda:"):
+            try:
+                return int(device.split(":", 1)[1])
+            except ValueError:
+                return None
+        return None
+
     def _cuda_supports_bool_argsort(self) -> bool:
         """Return whether CUDA argsort supports bool tensors on the active device."""
         if not torch.cuda.is_available():
@@ -142,7 +151,9 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
         )
         if use_flash_attention and flash_attn_supported_dtype and self.is_flash_attention_available(device):
             attn_implementation = "flash_attention_2"
-        elif device == "cuda" and not gpu_config.cuda_supports_bfloat16():
+        elif device.split(":", 1)[0] == "cuda" and not gpu_config.cuda_supports_bfloat16(
+            self._cuda_device_index(device)
+        ):
             if getattr(self, "dtype", None) == torch.float32:
                 # float32 doesn't need eager attention workaround — SDPA is stable.
                 logger.info(

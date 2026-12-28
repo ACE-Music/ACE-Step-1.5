@@ -284,19 +284,20 @@ class StartupModelInitTests(unittest.TestCase):
             return False if name == "ACESTEP_NO_INIT" else default
 
         with patch.dict(os.environ, {}, clear=True):
-            initialize_models_at_startup(
-                app=app,
-                handler=handler,
-                llm_handler=MagicMock(),
-                handler2=None,
-                handler3=None,
-                config_path2="",
-                config_path3="",
-                get_project_root=MagicMock(return_value="k:/repo"),
-                get_model_name=MagicMock(return_value="acestep-v15-turbo"),
-                ensure_model_downloaded=MagicMock(),
-                env_bool=_env_bool,
-            )
+            with patch("torch.cuda.is_available", return_value=True):
+                initialize_models_at_startup(
+                    app=app,
+                    handler=handler,
+                    llm_handler=MagicMock(),
+                    handler2=None,
+                    handler3=None,
+                    config_path2="",
+                    config_path3="",
+                    get_project_root=MagicMock(return_value="k:/repo"),
+                    get_model_name=MagicMock(return_value="acestep-v15-turbo"),
+                    ensure_model_downloaded=MagicMock(),
+                    env_bool=_env_bool,
+                )
 
         handler.initialize_service.assert_called_once()
         self.assertEqual(

@@ -165,16 +165,17 @@ class ModelInitServiceTests(unittest.TestCase):
                     "acestep.api.http.model_init_service.get_gpu_config",
                     return_value=_FakeGpuConfig(),
                 ):
-                    initialize_models_for_request(
-                        app_state=state,
-                        model_name="acestep-v15-base",
-                        init_llm=False,
-                        requested_lm_model_path=None,
-                        get_project_root=lambda: "/tmp/non-existent",
-                        get_model_name=lambda p: str(p).split("/")[-1].split("\\")[-1],
-                        ensure_model_downloaded=lambda *_: "",
-                        env_bool=lambda *_: False,
-                    )
+                    with mock.patch("torch.cuda.is_available", return_value=True):
+                        initialize_models_for_request(
+                            app_state=state,
+                            model_name="acestep-v15-base",
+                            init_llm=False,
+                            requested_lm_model_path=None,
+                            get_project_root=lambda: "/tmp/non-existent",
+                            get_model_name=lambda p: str(p).split("/")[-1].split("\\")[-1],
+                            ensure_model_downloaded=lambda *_: "",
+                            env_bool=lambda *_: False,
+                        )
 
         self.assertEqual("int8_weight_only", captured.get("quantization"))
 

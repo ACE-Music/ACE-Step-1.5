@@ -1152,16 +1152,35 @@ class CudaDtypeOverrideTests(unittest.TestCase):
         host.dtype = torch.bfloat16
         return host
 
-    def _run_initialize(self, host, env_override: dict, device: str = "cuda") -> bool:
+    def _run_initialize(
+        self,
+        host,
+        env_override: dict,
+        device: str = "cuda",
+        bf16_side_effect=None,
+    ) -> bool:
         """Run initialize_service with mocked models and the given env override."""
         def _fake_load_main_model(**_kwargs):
             host.config = types.SimpleNamespace(_attn_implementation="sdpa")
             host.model = object()
 
+        bf16_patch = (
+            patch.object(
+                GPU_CONFIG_MODULE,
+                "cuda_supports_bfloat16",
+                side_effect=bf16_side_effect,
+            )
+            if bf16_side_effect is not None
+            else patch.object(
+                GPU_CONFIG_MODULE,
+                "cuda_supports_bfloat16",
+                return_value=True,
+            )
+        )
         patches = [
             patch.object(GPU_CONFIG_MODULE, "is_cuda_available", return_value=True),
             patch.object(GPU_CONFIG_MODULE, "is_rocm_available", return_value=False),
-            patch.object(GPU_CONFIG_MODULE, "cuda_supports_bfloat16", return_value=True),
+            bf16_patch,
             patch.object(host, "_ensure_models_present", return_value=None),
             patch.object(host, "_sync_model_code_if_needed"),
             patch.object(host, "_load_main_model_from_checkpoint", side_effect=_fake_load_main_model),
@@ -1227,6 +1246,40 @@ class CudaDtypeOverrideTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(host.dtype, torch.float32)
 
+    def test_indexed_cuda_device_probes_bf16_capability_of_target_index(self):
+        """It passes the parsed CUDA index when checking bfloat16 support (cuda:1)."""
+        host = self._make_cuda_host()
+        calls = []
+
+        def _bf16_side_effect(device_index=None):
+            calls.append(device_index)
+            return False
+
+        with patch.dict("os.environ", {}, clear=True):
+            ok = self._run_initialize(
+                host,
+                {},
+                device="cuda:1",
+                bf16_side_effect=_bf16_side_effect,
+            )
+        self.assertTrue(ok)
+        # The capability probe must target device index 1, not the current device.
+        self.assertEqual(calls, [1])
+        self.assertEqual(host.dtype, torch.float16)
+
+    def test_indexed_cuda_device_without_bf16_uses_float16(self):
+        """It selects float16 on an indexed pre-Ampere CUDA device (cuda:2)."""
+        host = self._make_cuda_host()
+        with patch.dict("os.environ", {}, clear=True):
+            ok = self._run_initialize(
+                host,
+                {},
+                device="cuda:2",
+                bf16_side_effect=lambda _i: False,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(host.dtype, torch.float16)
+
 
 class PreAmpereFloat32AttentionTests(unittest.TestCase):
     """Tests that float32 dtype uses SDPA (not eager) on Pre-Ampere CUDA."""
@@ -1243,6 +1296,8 @@ class PreAmpereFloat32AttentionTests(unittest.TestCase):
         selected_attn: list,
         *,
         flash_attn_available: bool = False,
+        device: str = "cuda",
+        bf16_side_effect=None,
     ) -> None:
         """Run _load_main_model_from_checkpoint with all external dependencies mocked."""
 
@@ -1273,7 +1328,10 @@ class PreAmpereFloat32AttentionTests(unittest.TestCase):
                 patch("torch.cuda.is_available", return_value=False), \
                 patch.dict("sys.modules", {"transformers": fake_transformers}), \
                 patch("torch.load", return_value=_ChainableMock()):
-            mock_gc.cuda_supports_bfloat16.return_value = False
+            if bf16_side_effect is not None:
+                mock_gc.cuda_supports_bfloat16.side_effect = bf16_side_effect
+            else:
+                mock_gc.cuda_supports_bfloat16.return_value = False
             host.is_flash_attention_available = Mock(return_value=flash_attn_available)
             host.offload_to_cpu = False
             host.offload_dit_to_cpu = False
@@ -1282,7 +1340,7 @@ class PreAmpereFloat32AttentionTests(unittest.TestCase):
             host._apply_cuda_bool_argsort_workaround = Mock()
             host._load_main_model_from_checkpoint(
                 model_checkpoint_path="/fake/path",
-                device="cuda",
+                device=device,
                 use_flash_attention=True,
                 compile_model=False,
                 quantization=None,
@@ -1319,6 +1377,34 @@ class PreAmpereFloat32AttentionTests(unittest.TestCase):
         selected_attn = []
         self._run_load_main_model(host, selected_attn)
         self.assertTrue(len(selected_attn) > 0, "Expected at least one from_pretrained call")
+        self.assertEqual(selected_attn[0], "eager")
+
+    def test_pre_ampere_float16_selects_eager_on_indexed_device(self):
+        """It selects eager attention for float16 on an indexed pre-Ampere CUDA device (cuda:0)."""
+        host = self._make_host_with_dtype(torch.float16)
+        selected_attn = []
+        self._run_load_main_model(host, selected_attn, device="cuda:0")
+        self.assertTrue(len(selected_attn) > 0, "Expected at least one from_pretrained call")
+        self.assertEqual(selected_attn[0], "eager")
+
+    def test_indexed_cuda_device_probes_bf16_capability_with_index(self):
+        """It passes the parsed CUDA index when probing bfloat16 support (cuda:1)."""
+        host = self._make_host_with_dtype(torch.float16)
+        selected_attn = []
+        calls = []
+
+        def _bf16_side_effect(device_index=None):
+            calls.append(device_index)
+            return False
+
+        self._run_load_main_model(
+            host,
+            selected_attn,
+            device="cuda:1",
+            bf16_side_effect=_bf16_side_effect,
+        )
+        self.assertTrue(len(selected_attn) > 0, "Expected at least one from_pretrained call")
+        self.assertEqual(calls, [1])
         self.assertEqual(selected_attn[0], "eager")
 
 
