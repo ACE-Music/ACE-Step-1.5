@@ -175,6 +175,23 @@ class LoRAResumeTest(unittest.TestCase):
         self.assertFalse(resumed.optimizer.state_dict()["state"])
         self.assertEqual(resumed.scheduler.state_dict(), scheduler_before)
 
+    def test_unreadable_training_state_keeps_restored_weights(self) -> None:
+        """A corrupt state file must not turn a restored adapter into a failed resume."""
+        for content in (b"", b"not a checkpoint"):
+            with self.subTest(content=content):
+                saved = _make_run(value=0.5)
+                save_checkpoint(
+                    saved.trainer, saved.optimizer, saved.scheduler, 1, 7, self.checkpoint
+                )
+                with open(os.path.join(self.checkpoint, "training_state.pt"), "wb") as state:
+                    state.write(content)
+                resumed = _make_run()
+
+                self.assertEqual(self._resume_v2(resumed), (0, 0))
+
+                self._assert_same_adapter(_adapter(resumed.model), _adapter(saved.model))
+                self.assertFalse(resumed.optimizer.state_dict()["state"])
+
     def test_checkpoint_metadata_can_be_read_without_a_decoder(self) -> None:
         """Existing callers that pass no decoder keep the old behaviour."""
         saved = _make_run(value=0.5)

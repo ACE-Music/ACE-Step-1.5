@@ -5,6 +5,7 @@ Provides functions for saving and loading LoRA checkpoints.
 """
 
 import os
+import pickle
 from typing import Optional, Dict, Any
 from loguru import logger
 
@@ -251,7 +252,7 @@ def load_training_checkpoint(
             logger.info(
                 f"Loaded checkpoint metadata from epoch {result['epoch']}, step {result['global_step']}"
             )
-        except (OSError, RuntimeError, ValueError) as e:
+        except (EOFError, OSError, RuntimeError, ValueError, pickle.UnpicklingError) as e:
             logger.warning(f"Failed to load training_state.pt: {e}")
     else:
         import re
