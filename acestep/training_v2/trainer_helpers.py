@@ -384,6 +384,15 @@ def resume_checkpoint(
         if ckpt_info["loaded_adapter"]:
             start_epoch = ckpt_info["epoch"]
             g_step = ckpt_info["global_step"]
+            if not ckpt_info["loaded_state"]:
+                yield TrainingUpdate(
+                    0,
+                    0.0,
+                    "[WARN] Only the LoRA weights were restored (no readable "
+                    f"training_state.pt), new optimizer from epoch {start_epoch}",
+                    kind="warn",
+                )
+                return (start_epoch, g_step)
             parts = [f"[OK] Resumed from epoch {start_epoch}, step {g_step}"]
             if ckpt_info["loaded_optimizer"]:
                 parts.append("optimizer OK")

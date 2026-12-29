@@ -101,14 +101,15 @@ class LoRAResumeTest(unittest.TestCase):
         for key, value in expected.items():
             torch.testing.assert_close(actual[key], value)
 
-    def _resume_v2(self, run: SimpleNamespace) -> tuple | None:
-        """Run the V2 resume generator and return its result."""
+    def _resume_v2(self, run: SimpleNamespace) -> tuple[tuple | None, list]:
+        """Run the V2 resume generator and return its result and updates."""
+        updates = []
         generator = resume_checkpoint(run.trainer, self.checkpoint, run.optimizer, run.scheduler)
         while True:
             try:
-                next(generator)
+                updates.append(next(generator))
             except StopIteration as stop:
-                return stop.value
+                return stop.value, updates
 
     def test_v2_resume_restores_weights_through_fabric_wrappers(self) -> None:
         """The V2 trainer restores weights, optimizer state and progress."""
@@ -118,18 +119,17 @@ class LoRAResumeTest(unittest.TestCase):
         peft_decoder = resumed.model.decoder
         resumed.model.decoder = _FabricWrapper(_FabricWrapper(peft_decoder))
 
-        self.assertEqual(self._resume_v2(resumed), (1, 7))
+        result, updates = self._resume_v2(resumed)
+
+        self.assertEqual(result, (1, 7))
+        self.assertEqual([update.kind for update in updates], ["info"])
 
         resumed.model.decoder = peft_decoder
         self._assert_same_adapter(_adapter(resumed.model), _adapter(saved.model))
         self.assertTrue(resumed.optimizer.state_dict()["state"])
 
-    def test_gradio_trainer_resume_restores_weights(self) -> None:
-        """LoRATrainer, resumed with no epochs left, saves the checkpoint weights."""
-        saved = _make_run(value=0.5)
-        save_training_checkpoint(
-            saved.model, saved.optimizer, saved.scheduler, 1, 1, self.checkpoint
-        )
+    def _resume_gradio(self) -> tuple[nn.Module, list[str]]:
+        """Resume LoRATrainer for one epoch in total; return its model and messages."""
         tensor_dir = os.path.join(self.root, "tensors")
         os.makedirs(tensor_dir)
         torch.save(
@@ -156,9 +156,35 @@ class LoRAResumeTest(unittest.TestCase):
             update[2]
             for update in trainer.train_from_preprocessed(tensor_dir, resume_from=self.checkpoint)
         ]
+        return handler.model, messages
+
+    def test_gradio_trainer_resume_restores_weights(self) -> None:
+        """LoRATrainer, resumed with no epochs left, keeps the checkpoint weights."""
+        saved = _make_run(value=0.5)
+        save_training_checkpoint(
+            saved.model, saved.optimizer, saved.scheduler, 1, 1, self.checkpoint
+        )
+
+        model, messages = self._resume_gradio()
 
         self.assertTrue(any("Resumed from epoch 1" in m for m in messages), messages)
-        self._assert_same_adapter(_adapter(handler.model), _adapter(saved.model))
+        self._assert_same_adapter(_adapter(model), _adapter(saved.model))
+
+    def test_gradio_trainer_reports_weights_only_restart(self) -> None:
+        """LoRATrainer must not call a restart without training state a resume."""
+        saved = _make_run(value=0.5)
+        save_training_checkpoint(
+            saved.model, saved.optimizer, saved.scheduler, 1, 1, self.checkpoint
+        )
+        with open(os.path.join(self.checkpoint, "training_state.pt"), "wb"):
+            pass
+
+        _, messages = self._resume_gradio()
+
+        self.assertTrue(
+            any("Only the LoRA weights were restored" in m for m in messages), messages
+        )
+        self.assertFalse(any("Resumed from" in m for m in messages), messages)
 
     def test_mismatched_checkpoint_raises_and_changes_nothing(self) -> None:
         """A checkpoint of another rank must not leave a half-restored run."""
@@ -187,8 +213,11 @@ class LoRAResumeTest(unittest.TestCase):
                     state.write(content)
                 resumed = _make_run()
 
-                self.assertEqual(self._resume_v2(resumed), (0, 0))
+                result, updates = self._resume_v2(resumed)
 
+                self.assertEqual(result, (0, 0))
+                self.assertEqual([update.kind for update in updates], ["warn"])
+                self.assertIn("Only the LoRA weights were restored", updates[0].msg)
                 self._assert_same_adapter(_adapter(resumed.model), _adapter(saved.model))
                 self.assertFalse(resumed.optimizer.state_dict()["state"])
 

@@ -176,6 +176,8 @@ def load_training_checkpoint(
         - global_step: Saved global step
         - adapter_path: Path to adapter weights
         - loaded_adapter: Whether adapter weights were loaded into decoder
+        - loaded_state: Whether training_state.pt was read. When False, only the adapter
+          weights can be restored, not the progress of the previous run
         - loaded_optimizer: Whether optimizer state was loaded (True when optimizer param provided and state loaded)
         - loaded_scheduler: Whether scheduler state was loaded (True when scheduler param provided and state loaded)
     """
@@ -184,6 +186,7 @@ def load_training_checkpoint(
         "global_step": 0,
         "adapter_path": None,
         "loaded_adapter": False,
+        "loaded_state": False,
         "loaded_optimizer": False,
         "loaded_scheduler": False,
     }
@@ -211,6 +214,7 @@ def load_training_checkpoint(
             training_state = torch.load(
                 state_path, map_location=device, weights_only=True
             )
+            result["loaded_state"] = True
 
             if "epoch" in training_state:
                 try:

@@ -882,9 +882,14 @@ class LoRATrainer:
                         start_epoch = checkpoint_info["epoch"]
                         global_step = checkpoint_info["global_step"]
 
-                        status_parts = [
-                            f"✅ Resumed from epoch {start_epoch}, step {global_step}"
-                        ]
+                        if checkpoint_info["loaded_state"]:
+                            status = f"✅ Resumed from epoch {start_epoch}, step {global_step}"
+                        else:
+                            status = (
+                                "⚠️ Only the LoRA weights were restored (no readable "
+                                f"training_state.pt), new optimizer from epoch {start_epoch}"
+                            )
+                        status_parts = [status]
                         if checkpoint_info["loaded_optimizer"]:
                             status_parts.append("optimizer ✓")
                         if checkpoint_info["loaded_scheduler"]:
