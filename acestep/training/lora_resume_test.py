@@ -185,6 +185,8 @@ class LoRAResumeTest(unittest.TestCase):
             any("Only the LoRA weights were restored" in m for m in messages), messages
         )
         self.assertFalse(any("Resumed from" in m for m in messages), messages)
+        self.assertFalse(any(m.startswith("❌") for m in messages), messages)
+        self.assertIn("Training complete", messages[-1])
 
     def test_mismatched_checkpoint_raises_and_changes_nothing(self) -> None:
         """A checkpoint of another rank must not leave a half-restored run."""
@@ -198,6 +200,21 @@ class LoRAResumeTest(unittest.TestCase):
             self._resume_v2(resumed)
 
         self._assert_same_adapter(_adapter(resumed.model), before)
+        self.assertFalse(resumed.optimizer.state_dict()["state"])
+        self.assertEqual(resumed.scheduler.state_dict(), scheduler_before)
+
+    def test_missing_adapter_file_leaves_training_state_untouched(self) -> None:
+        """Without adapter weights, old optimizer state must not be applied."""
+        saved = _make_run(value=0.5)
+        save_checkpoint(saved.trainer, saved.optimizer, saved.scheduler, 1, 7, self.checkpoint)
+        os.remove(os.path.join(self.checkpoint, "adapter_model.safetensors"))
+        resumed = _make_run()
+        scheduler_before = resumed.scheduler.state_dict()
+
+        result, updates = self._resume_v2(resumed)
+
+        self.assertIsNone(result)
+        self.assertEqual([update.kind for update in updates], ["warn"])
         self.assertFalse(resumed.optimizer.state_dict()["state"])
         self.assertEqual(resumed.scheduler.state_dict(), scheduler_before)
 
@@ -215,7 +232,7 @@ class LoRAResumeTest(unittest.TestCase):
 
                 result, updates = self._resume_v2(resumed)
 
-                self.assertEqual(result, (0, 0))
+                self.assertEqual(result, (1, 0))
                 self.assertEqual([update.kind for update in updates], ["warn"])
                 self.assertIn("Only the LoRA weights were restored", updates[0].msg)
                 self._assert_same_adapter(_adapter(resumed.model), _adapter(saved.model))

@@ -167,8 +167,9 @@ def load_training_checkpoint(
             When provided, loads scheduler_state_dict from the checkpoint.
         device: Device to load tensors to
         decoder: PEFT decoder to load the adapter weights into (optional).
-            Loaded before the optimizer and scheduler, so a checkpoint that does
-            not match the decoder raises without changing any of them.
+            Loaded before the optimizer and scheduler. A checkpoint that does not
+            match the decoder raises, and one without adapter weights returns
+            early, both without changing the optimizer or scheduler.
 
     Returns:
         Dictionary with checkpoint info:
@@ -207,6 +208,8 @@ def load_training_checkpoint(
         result["loaded_adapter"] = load_adapter_weights(
             decoder, result["adapter_path"], device
         )
+        if not result["loaded_adapter"]:
+            return result
 
     state_path = os.path.join(safe_dir, "training_state.pt")
     if os.path.isfile(state_path):
@@ -258,14 +261,15 @@ def load_training_checkpoint(
             )
         except (EOFError, OSError, RuntimeError, ValueError, pickle.UnpicklingError) as e:
             logger.warning(f"Failed to load training_state.pt: {e}")
-    else:
+
+    if not result["loaded_state"]:
         import re
 
         match = re.search(r"epoch_(\d+)", safe_dir)
         if match:
             result["epoch"] = int(match.group(1))
             logger.info(
-                f"No training_state.pt found, extracted epoch {result['epoch']} from path"
+                f"No usable training_state.pt, extracted epoch {result['epoch']} from path"
             )
 
     return result
