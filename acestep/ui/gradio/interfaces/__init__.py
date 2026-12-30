@@ -343,7 +343,9 @@ def create_gradio_interface(dit_handler, llm_handler, dataset_handler, init_para
                 
                 # Results Section (inside the Generation tab, wrapped for visibility control)
                 with gr.Column(visible=True) as results_wrapper:
-                    results_section = create_results_section(dit_handler)
+                    results_section = create_results_section(
+                        dit_handler, initial_batch_size=gen_section["batch_size_input"].value
+                    )
                 # Store the wrapper in gen_section so event handlers can toggle it
                 gen_section["results_wrapper"] = results_wrapper
             

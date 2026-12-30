@@ -94,7 +94,7 @@ def _create_audio_column(n, visible=True):
     }
 
 
-def create_results_section(dit_handler) -> dict:
+def create_results_section(dit_handler, initial_batch_size: int = 2) -> dict:
     """Create results display section"""
     with gr.Accordion(t("results.title"), open=True):
         create_help_button("results")
@@ -115,13 +115,13 @@ def create_results_section(dit_handler) -> dict:
         with gr.Row():
             cols_1_4 = []
             for i in range(1, 5):
-                cols_1_4.append(_create_audio_column(i, visible=(i <= 2)))
+                cols_1_4.append(_create_audio_column(i, visible=(i <= max(initial_batch_size, 1))))
         
-        # Row 2: samples 5-8 (initially hidden)
-        with gr.Row(visible=False) as audio_row_5_8:
+        # Row 2: samples 5-8 (hidden unless the initial batch size needs it)
+        with gr.Row(visible=initial_batch_size >= 5) as audio_row_5_8:
             cols_5_8 = []
             for i in range(5, 9):
-                cols_5_8.append(_create_audio_column(i, visible=True))
+                cols_5_8.append(_create_audio_column(i, visible=(i <= initial_batch_size)))
         
         all_cols = cols_1_4 + cols_5_8
         
