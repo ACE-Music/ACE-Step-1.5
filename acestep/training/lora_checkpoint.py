@@ -5,6 +5,7 @@ Provides functions for saving and loading LoRA checkpoints.
 """
 
 import os
+import pickle
 from typing import Optional, Dict, Any
 from loguru import logger
 
@@ -13,6 +14,7 @@ from torch.nn import Module
 
 from acestep.training.path_safety import safe_path
 from acestep.training.configs import LoRAConfig
+from acestep.training.lora_resume import load_adapter_weights
 
 try:
     from peft import PeftModel
@@ -153,6 +155,7 @@ def load_training_checkpoint(
     optimizer=None,
     scheduler=None,
     device: torch.device = None,
+    decoder: Optional[Module] = None,
 ) -> Dict[str, Any]:
     """Load training checkpoint.
 
@@ -163,12 +166,19 @@ def load_training_checkpoint(
         scheduler: Scheduler instance to load state into (optional).
             When provided, loads scheduler_state_dict from the checkpoint.
         device: Device to load tensors to
+        decoder: PEFT decoder to load the adapter weights into (optional).
+            Loaded before the optimizer and scheduler. A checkpoint that does not
+            match the decoder raises, and one without adapter weights returns
+            early, both without changing the optimizer or scheduler.
 
     Returns:
         Dictionary with checkpoint info:
         - epoch: Saved epoch number
         - global_step: Saved global step
         - adapter_path: Path to adapter weights
+        - loaded_adapter: Whether adapter weights were loaded into decoder
+        - loaded_state: Whether training_state.pt was read. When False, only the adapter
+          weights can be restored, not the progress of the previous run
         - loaded_optimizer: Whether optimizer state was loaded (True when optimizer param provided and state loaded)
         - loaded_scheduler: Whether scheduler state was loaded (True when scheduler param provided and state loaded)
     """
@@ -176,6 +186,8 @@ def load_training_checkpoint(
         "epoch": 0,
         "global_step": 0,
         "adapter_path": None,
+        "loaded_adapter": False,
+        "loaded_state": False,
         "loaded_optimizer": False,
         "loaded_scheduler": False,
     }
@@ -192,12 +204,20 @@ def load_training_checkpoint(
     elif os.path.isdir(safe_dir):
         result["adapter_path"] = safe_dir
 
+    if decoder is not None and result["adapter_path"]:
+        result["loaded_adapter"] = load_adapter_weights(
+            decoder, result["adapter_path"], device
+        )
+        if not result["loaded_adapter"]:
+            return result
+
     state_path = os.path.join(safe_dir, "training_state.pt")
     if os.path.isfile(state_path):
         try:
             training_state = torch.load(
                 state_path, map_location=device, weights_only=True
             )
+            result["loaded_state"] = True
 
             if "epoch" in training_state:
                 try:
@@ -239,16 +259,22 @@ def load_training_checkpoint(
             logger.info(
                 f"Loaded checkpoint metadata from epoch {result['epoch']}, step {result['global_step']}"
             )
-        except (OSError, RuntimeError, ValueError) as e:
+        except (EOFError, OSError, RuntimeError, ValueError, pickle.UnpicklingError) as e:
             logger.warning(f"Failed to load training_state.pt: {e}")
-    else:
+
+    if not result["loaded_state"]:
         import re
 
-        match = re.search(r"epoch_(\d+)", safe_dir)
+        # Use the checkpoint's own directory name, as parent directories may also
+        # contain "epoch_<n>". A path to its adapter/ subdirectory is accepted too.
+        parent, name = os.path.split(safe_dir)
+        if name == "adapter":
+            name = os.path.basename(parent)
+        match = re.search(r"epoch_(\d+)", name)
         if match:
             result["epoch"] = int(match.group(1))
             logger.info(
-                f"No training_state.pt found, extracted epoch {result['epoch']} from path"
+                f"No usable training_state.pt, extracted epoch {result['epoch']} from path"
             )
 
     return result

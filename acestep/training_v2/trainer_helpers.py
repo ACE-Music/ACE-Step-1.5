@@ -377,28 +377,22 @@ def resume_checkpoint(
         optimizer=optimizer,
         scheduler=scheduler,
         device=module.device,
+        decoder=module.model.decoder,
     )
     if ckpt_info["adapter_path"]:
         adapter_path = ckpt_info["adapter_path"]
-        aw_path = os.path.join(adapter_path, "adapter_model.safetensors")
-        if not os.path.exists(aw_path):
-            aw_path = os.path.join(adapter_path, "adapter_model.bin")
-
-        if os.path.exists(aw_path):
-            from safetensors.torch import load_file
-
-            state_dict = (
-                load_file(aw_path)
-                if aw_path.endswith(".safetensors")
-                else torch.load(aw_path, map_location=module.device, weights_only=True)
-            )
-            decoder = module.model.decoder
-            if hasattr(decoder, "_forward_module"):
-                decoder = decoder._forward_module
-            decoder.load_state_dict(state_dict, strict=False)
-
+        if ckpt_info["loaded_adapter"]:
             start_epoch = ckpt_info["epoch"]
             g_step = ckpt_info["global_step"]
+            if not ckpt_info["loaded_state"]:
+                yield TrainingUpdate(
+                    0,
+                    0.0,
+                    "[WARN] Only the LoRA weights were restored (no readable "
+                    f"training_state.pt), new optimizer from epoch {start_epoch}",
+                    kind="warn",
+                )
+                return (start_epoch, g_step)
             parts = [f"[OK] Resumed from epoch {start_epoch}, step {g_step}"]
             if ckpt_info["loaded_optimizer"]:
                 parts.append("optimizer OK")
