@@ -238,6 +238,19 @@ class LoRAResumeTest(unittest.TestCase):
                 self._assert_same_adapter(_adapter(resumed.model), _adapter(saved.model))
                 self.assertFalse(resumed.optimizer.state_dict()["state"])
 
+    def test_epoch_fallback_ignores_parent_directories(self) -> None:
+        """Only the checkpoint's own directory name may supply the epoch."""
+        run_dir = os.path.join(self.root, "epoch_500_experiment")
+        for name, epoch in (
+            ("epoch_3_loss_0.1", 3),
+            (os.path.join("epoch_4_loss_0.1", "adapter"), 4),
+            ("best", 0),
+        ):
+            with self.subTest(name=name):
+                checkpoint = os.path.join(run_dir, name)
+                os.makedirs(checkpoint)
+                self.assertEqual(load_training_checkpoint(checkpoint)["epoch"], epoch)
+
     def test_checkpoint_metadata_can_be_read_without_a_decoder(self) -> None:
         """Existing callers that pass no decoder keep the old behaviour."""
         saved = _make_run(value=0.5)

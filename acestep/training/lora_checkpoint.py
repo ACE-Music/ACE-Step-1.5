@@ -265,7 +265,12 @@ def load_training_checkpoint(
     if not result["loaded_state"]:
         import re
 
-        match = re.search(r"epoch_(\d+)", safe_dir)
+        # Use the checkpoint's own directory name, as parent directories may also
+        # contain "epoch_<n>". A path to its adapter/ subdirectory is accepted too.
+        parent, name = os.path.split(safe_dir)
+        if name == "adapter":
+            name = os.path.basename(parent)
+        match = re.search(r"epoch_(\d+)", name)
         if match:
             result["epoch"] = int(match.group(1))
             logger.info(
