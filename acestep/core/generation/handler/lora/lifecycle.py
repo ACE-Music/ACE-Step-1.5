@@ -176,9 +176,26 @@ def _load_lokr_adapter(decoder: Any, weights_path: str) -> Any:
         except Exception as exc:
             logger.warning(f"DoRA mode not supported in current LyCORIS build: {exc}")
 
+    previous_net = getattr(decoder, "_lycoris_net", None)
     lycoris_net.apply_to()
     decoder._lycoris_net = lycoris_net
-    lycoris_net.load_weights(weights_path)
+    load_report = lycoris_net.load_weights(weights_path)
+    missing = load_report.get("missing keys", [])
+    unexpected = load_report.get("unexpected keys", [])
+    if missing and len(missing) == len(lycoris_net.state_dict()):
+        # Nothing matched: undo the injection and keep any adapter that was loaded before.
+        lycoris_net.restore()
+        decoder._lycoris_net = previous_net
+        raise ValueError(
+            f"no LoKr weights in {weights_path} match this model "
+            f"({len(missing)} expected keys missing, {len(unexpected)} unexpected keys in file)"
+        )
+    if missing or unexpected:
+        logger.warning(
+            f"LoKr weights from {weights_path} only partly match this model: "
+            f"{len(missing)} expected keys missing (e.g. {missing[:3]}), "
+            f"{len(unexpected)} unexpected keys in file (e.g. {unexpected[:3]})"
+        )
     return lycoris_net
 
 
