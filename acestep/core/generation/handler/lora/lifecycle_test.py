@@ -179,6 +179,7 @@ class LifecycleTests(unittest.TestCase):
         decoder = _DummyDecoder()
         base_net = Mock()
         dora_net = Mock()
+        dora_net.load_weights.return_value = {}
         create_lycoris = Mock(side_effect=[base_net, dora_net])
         fake_lycoris = SimpleNamespace(
             LycorisNetwork=SimpleNamespace(apply_preset=Mock()),
@@ -202,6 +203,7 @@ class LifecycleTests(unittest.TestCase):
         """DoRA create failures should warn and keep the initially created LyCORIS net."""
         decoder = _DummyDecoder()
         base_net = Mock()
+        base_net.load_weights.return_value = {}
         create_lycoris = Mock(side_effect=[base_net, RuntimeError("unsupported")])
         fake_lycoris = SimpleNamespace(
             LycorisNetwork=SimpleNamespace(apply_preset=Mock()),
@@ -220,6 +222,62 @@ class LifecycleTests(unittest.TestCase):
         base_net.apply_to.assert_called_once_with()
         base_net.load_weights.assert_called_once_with("weights.safetensors")
         self.assertIs(decoder._lycoris_net, base_net)
+
+    def _load_lokr_with_report(self, load_report, previous_net=None):
+        """Run ``_load_lokr_adapter`` on a two-key net whose ``load_weights`` returns ``load_report``."""
+        decoder = _DummyDecoder()
+        decoder._lycoris_net = previous_net
+        net = Mock()
+        net.state_dict.return_value = {"a": torch.zeros(1), "b": torch.zeros(1)}
+        net.load_weights.return_value = load_report
+        fake_lycoris = SimpleNamespace(
+            LycorisNetwork=SimpleNamespace(apply_preset=Mock()),
+            create_lycoris=Mock(return_value=net),
+        )
+        with patch.dict("sys.modules", {"lycoris": fake_lycoris}):
+            with patch.object(lifecycle, "_load_lokr_config", return_value=lifecycle.LoKRConfig()):
+                with patch.object(lifecycle.logger, "warning") as mock_warning:
+                    try:
+                        lifecycle._load_lokr_adapter(decoder, "weights.safetensors")
+                        error = None
+                    except ValueError as exc:
+                        error = exc
+        return decoder, net, mock_warning, error
+
+    def test_load_lokr_adapter_rejects_weights_when_no_key_matches(self):
+        """A file matching no key should raise and leave no LyCORIS hooks on the decoder."""
+        decoder, net, _, error = self._load_lokr_with_report(
+            {"missing keys": ["a", "b"], "unexpected keys": ["x", "y"]}
+        )
+        self.assertIn("no LoKr weights", str(error))
+        net.restore.assert_called_once_with()
+        self.assertIsNone(decoder._lycoris_net)
+
+    def test_load_lokr_adapter_keeps_previous_net_when_no_key_matches(self):
+        """A rejected file should not lose track of an adapter loaded earlier."""
+        previous_net = Mock()
+        decoder, net, _, error = self._load_lokr_with_report(
+            {"missing keys": ["a", "b"]}, previous_net=previous_net
+        )
+        self.assertIsNotNone(error)
+        net.restore.assert_called_once_with()
+        previous_net.restore.assert_not_called()
+        self.assertIs(decoder._lycoris_net, previous_net)
+
+    def test_load_lokr_adapter_warns_on_partial_match(self):
+        """A partly matching file should still load, with one warning."""
+        decoder, net, mock_warning, error = self._load_lokr_with_report({"missing keys": ["b"]})
+        self.assertIsNone(error)
+        mock_warning.assert_called_once()
+        net.restore.assert_not_called()
+        self.assertIs(decoder._lycoris_net, net)
+
+    def test_load_lokr_adapter_is_silent_on_full_match(self):
+        """A fully matching file should load without a warning."""
+        decoder, net, mock_warning, error = self._load_lokr_with_report({})
+        self.assertIsNone(error)
+        mock_warning.assert_not_called()
+        self.assertIs(decoder._lycoris_net, net)
 
     def test_unload_lora_restores_lokr_adapter_before_state_restore(self):
         """Unload should call LyCORIS restore() and then restore decoder weights."""
