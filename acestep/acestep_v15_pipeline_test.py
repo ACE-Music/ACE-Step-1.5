@@ -125,7 +125,9 @@ class PipelineStartupBackendTests(unittest.TestCase):
 
     def test_main_forces_pt_backend_for_api_env_override(self) -> None:
         """API-mode env overrides should still resolve to the safe startup backend."""
-        api_routes_module = types.SimpleNamespace(setup_api_routes=MagicMock())
+        api_routes_module = types.SimpleNamespace(
+            setup_api_routes=MagicMock(), shutdown_generation_executor=MagicMock()
+        )
 
         with patch.dict(
             sys.modules,
@@ -147,6 +149,7 @@ class PipelineStartupBackendTests(unittest.TestCase):
 
         self.assertEqual("pt", llm_handler.initialize.call_args.kwargs["backend"])
         self.assertEqual("pt", captured["init_params"]["backend"])
+        api_routes_module.shutdown_generation_executor.assert_called_once_with()
 
 
 if __name__ == "__main__":

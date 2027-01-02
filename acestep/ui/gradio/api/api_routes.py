@@ -228,10 +228,15 @@ def _cached_failed_task(task_id: str) -> bool:
     return bool(data and data.get("status") == "failed")
 
 
-def _prune_task_registry_locked() -> None:
-    """Evict queryable terminal tasks without losing uncached failures."""
+def _prune_task_registry_locked(reserve_slot: bool = False) -> None:
+    """Evict queryable terminal tasks without losing uncached failures.
 
-    while len(_task_registry) > _TASK_REGISTRY_MAX_SIZE:
+    When ``reserve_slot`` is true, also make room for one new task at the cap.
+    """
+
+    while len(_task_registry) > _TASK_REGISTRY_MAX_SIZE or (
+        reserve_slot and len(_task_registry) >= _TASK_REGISTRY_MAX_SIZE
+    ):
         terminal_task_ids = []
         uncached_failed_task_ids = []
         for task_id, task in _task_registry.items():
@@ -251,11 +256,23 @@ def _prune_task_registry_locked() -> None:
         del _task_registry[task_id]
 
 
+def _ensure_generation_registry_capacity_locked() -> None:
+    """Make room for a task or reject when retained errors cannot be evicted."""
+
+    if len(_task_registry) < _TASK_REGISTRY_MAX_SIZE:
+        return
+    _prune_task_registry_locked(reserve_slot=True)
+    if len(_task_registry) >= _TASK_REGISTRY_MAX_SIZE:
+        raise HTTPException(status_code=429, detail="Server busy: queue is full")
+
+
 def _register_generation_task(task_id: str) -> None:
     """Register a queued task before scheduling its worker."""
 
     now = time.time()
     with _task_registry_lock:
+        if task_id not in _task_registry:
+            _ensure_generation_registry_capacity_locked()
         _task_registry[task_id] = {
             "id": task_id,
             "status": "queued",
@@ -276,6 +293,7 @@ def _acquire_generation_slot(task_id: str) -> None:
             and _pending_generation_count >= _PENDING_GENERATION_MAX_SIZE
         ):
             raise HTTPException(status_code=429, detail="Server busy: queue is full")
+        _ensure_generation_registry_capacity_locked()
         _pending_generation_count += 1
         _pending_generation_task_ids.add(task_id)
 
@@ -510,6 +528,12 @@ async def _run_serialized(func: Any, *args: Any, **kwargs: Any) -> Any:
     return await loop.run_in_executor(
         _generation_executor, partial(func, *args, **kwargs)
     )
+
+
+def shutdown_generation_executor() -> None:
+    """Cancel queued work without waiting for the active generation."""
+
+    _generation_executor.shutdown(wait=False, cancel_futures=True)
 
 
 def _generation_error(exc: Exception) -> List[Dict[str, Any]]:

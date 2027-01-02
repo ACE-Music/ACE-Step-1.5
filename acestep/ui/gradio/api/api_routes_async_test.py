@@ -665,7 +665,7 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
             )
 
     def test_uncached_failed_task_is_not_evicted(self):
-        """A cache-write failure must not turn an evicted failure into status 0."""
+        """At the cap, retained failures cause backpressure instead of loss."""
 
         error = [{"status": 2, "error": "cancelled", "status_code": 500}]
         with mock.patch.dict(api_routes._task_registry, {}, clear=True), mock.patch.object(
@@ -675,7 +675,10 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
         ), mock.patch.object(api_routes, "get_result", return_value=None):
             api_routes._register_generation_task("failed-task")
             api_routes._mark_generation_task_cancelled("failed-task")
-            api_routes._register_generation_task("new-task")
+            with self.assertRaises(HTTPException) as raised:
+                api_routes._register_generation_task("new-task")
+            self.assertEqual(429, raised.exception.status_code)
+            self.assertEqual(1, len(api_routes._task_registry))
 
             response = self.client.post(
                 "/query_result", json={"task_id_list": ["failed-task"]}
@@ -687,6 +690,68 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
         self.assertEqual(
             "Generation task cancelled", json.loads(result["result"])[0]["error"]
         )
+
+    def test_shutdown_generation_executor_cancels_queued_futures(self):
+        """Shutdown cancels queued work without waiting for active work."""
+
+        executor = ThreadPoolExecutor(max_workers=1)
+        started = threading.Event()
+        release = threading.Event()
+
+        def block_worker():
+            started.set()
+            if not release.wait(timeout=5):
+                raise AssertionError("test did not release worker")
+
+        running = executor.submit(block_worker)
+        self.assertTrue(started.wait(timeout=2), "worker did not start")
+        queued = executor.submit(lambda: None)
+        try:
+            with mock.patch.object(api_routes, "_generation_executor", executor):
+                api_routes.shutdown_generation_executor()
+            self.assertTrue(queued.cancelled())
+            self.assertFalse(running.cancelled())
+        finally:
+            release.set()
+            running.result(timeout=2)
+            executor.shutdown(wait=True)
+
+    def test_uncached_failures_trigger_backpressure_at_registry_cap(self):
+        """Persistent cache failures preserve errors and reject new admissions."""
+
+        def fake_generate_music(**_kwargs):
+            """Fail generation while the result cache is unavailable."""
+
+            raise RuntimeError("boom")
+
+        with self._inference(fake_generate_music) as store_result, mock.patch.dict(
+            api_routes._task_registry, {}, clear=True
+        ), mock.patch.object(
+            api_routes, "_TASK_REGISTRY_MAX_SIZE", 2
+        ), mock.patch.object(
+            api_routes, "get_result", return_value=None
+        ), self._pending_limit(10):
+            store_result.side_effect = RuntimeError("cache unavailable")
+            task_ids = []
+            for _ in range(2):
+                response = self.client.post("/release_task", json={"prompt": "first"})
+                self.assertEqual(200, response.status_code)
+                task_id = response.json()["data"]["task_id"]
+                task_ids.append(task_id)
+                self.assertEqual(2, self._wait_for_terminal_status(task_id)["status"])
+
+            third_response = self.client.post("/release_task", json={"prompt": "third"})
+            if third_response.status_code == 200:
+                third_task_id = third_response.json()["data"]["task_id"]
+                self._wait_for_terminal_status(third_task_id)
+
+            self.assertEqual(429, third_response.status_code)
+            self.assertEqual("Server busy: queue is full", third_response.json()["detail"])
+            self.assertLessEqual(len(api_routes._task_registry), 2)
+            query_response = self.client.post(
+                "/query_result", json={"task_id_list": [task_ids[0]]}
+            )
+            self.assertEqual(2, query_response.json()["data"][0]["status"])
 
 
 if __name__ == "__main__":

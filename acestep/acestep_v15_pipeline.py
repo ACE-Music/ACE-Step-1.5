@@ -684,6 +684,9 @@ def main():
 
                     time.sleep(1)
             except KeyboardInterrupt:
+                from acestep.ui.gradio.api.api_routes import shutdown_generation_executor
+
+                shutdown_generation_executor()
                 print("\nShutting down...")
         else:
             demo.launch(
