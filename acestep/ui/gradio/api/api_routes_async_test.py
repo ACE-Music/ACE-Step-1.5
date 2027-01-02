@@ -1,5 +1,6 @@
 """Regression tests for asynchronous Gradio generation task lifecycle."""
 
+import asyncio
 import json
 import threading
 import time
@@ -49,6 +50,19 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
             "acestep.ui.gradio.api.api_routes.store_result"
         ) as store_result:
             yield store_result
+
+    @contextmanager
+    def _pending_limit(self, limit):
+        """Isolate pending admission state and set a small cap."""
+
+        with mock.patch.object(
+            api_routes, "_PENDING_GENERATION_MAX_SIZE", limit
+        ), mock.patch.object(
+            api_routes, "_pending_generation_count", 0
+        ), mock.patch.object(
+            api_routes, "_pending_generation_task_ids", set()
+        ):
+            yield
 
     def _wait_for_terminal_status(self, task_id, headers=None):
         """Poll the public query endpoint until a task reaches status 1 or 2."""
@@ -327,6 +341,267 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
         self.assertEqual(400, response.status_code)
         register.assert_not_called()
 
+    def test_pending_cap_rejects_second_submission(self):
+        """A full pending queue rejects overflow before registry insertion."""
+
+        generation_started = threading.Event()
+        release_generation = threading.Event()
+        generation_finished = threading.Event()
+
+        def fake_generate_music(**_kwargs):
+            """Hold the first generation while overflow is submitted."""
+
+            generation_started.set()
+            try:
+                if not release_generation.wait(timeout=5):
+                    raise AssertionError("test did not release generation")
+                return SimpleNamespace(success=True, audios=[], error=None, status_message="")
+            finally:
+                generation_finished.set()
+
+        with self._inference(fake_generate_music), self._pending_limit(1):
+            first_response = self.client.post("/release_task", json={"prompt": "first"})
+            self.assertEqual(200, first_response.status_code)
+            first_task_id = first_response.json()["data"]["task_id"]
+            self.assertTrue(generation_started.wait(timeout=2), "generation did not start")
+            second_task_id = None
+            try:
+                with mock.patch.object(
+                    api_routes,
+                    "_register_generation_task",
+                    wraps=api_routes._register_generation_task,
+                ) as register:
+                    second_response = self.client.post("/release_task", json={"prompt": "second"})
+                if second_response.status_code == 200:
+                    second_task_id = second_response.json()["data"]["task_id"]
+                self.assertEqual(429, second_response.status_code)
+                self.assertEqual("Server busy: queue is full", second_response.json()["detail"])
+                register.assert_not_called()
+            finally:
+                release_generation.set()
+                self.assertTrue(generation_finished.wait(timeout=2))
+                self._wait_for_terminal_status(first_task_id)
+                if second_task_id is not None:
+                    self._wait_for_terminal_status(second_task_id)
+
+    def test_pending_slot_released_after_success(self):
+        """A completed generation lets a later submission through."""
+
+        def fake_generate_music(**_kwargs):
+            """Return a successful generation immediately."""
+
+            return SimpleNamespace(success=True, audios=[], error=None, status_message="")
+
+        with self._inference(fake_generate_music), self._pending_limit(1):
+            first_response = self.client.post("/release_task", json={"prompt": "first"})
+            self.assertEqual(200, first_response.status_code)
+            first_task_id = first_response.json()["data"]["task_id"]
+            self.assertEqual(1, self._wait_for_terminal_status(first_task_id)["status"])
+            self.assertEqual(0, api_routes._pending_generation_count)
+            self.assertEqual(set(), api_routes._pending_generation_task_ids)
+
+            second_response = self.client.post("/release_task", json={"prompt": "second"})
+            self.assertEqual(200, second_response.status_code)
+            second_task_id = second_response.json()["data"]["task_id"]
+            self.assertEqual(1, self._wait_for_terminal_status(second_task_id)["status"])
+
+    def test_pending_slot_released_after_failure(self):
+        """A failed generation lets a later submission through."""
+
+        def fake_generate_music(**_kwargs):
+            """Raise a generation error immediately."""
+
+            raise RuntimeError("boom")
+
+        with self._inference(fake_generate_music), self._pending_limit(1):
+            first_response = self.client.post("/release_task", json={"prompt": "first"})
+            self.assertEqual(200, first_response.status_code)
+            first_task_id = first_response.json()["data"]["task_id"]
+            self.assertEqual(2, self._wait_for_terminal_status(first_task_id)["status"])
+            self.assertEqual(0, api_routes._pending_generation_count)
+            self.assertEqual(set(), api_routes._pending_generation_task_ids)
+
+            second_response = self.client.post("/release_task", json={"prompt": "second"})
+            self.assertEqual(200, second_response.status_code)
+            second_task_id = second_response.json()["data"]["task_id"]
+            self.assertEqual(2, self._wait_for_terminal_status(second_task_id)["status"])
+
+    def test_cancelled_generation_releases_pending_slot(self):
+        """Cancelling a running generation releases its slot while its worker finishes."""
+
+        generation_started = threading.Event()
+        release_generation = threading.Event()
+        generation_finished = threading.Event()
+
+        def fake_generate_music(**_kwargs):
+            """Hold a generation until the test cancels its async task."""
+
+            generation_started.set()
+            try:
+                if not release_generation.wait(timeout=5):
+                    raise AssertionError("test did not release generation")
+                return SimpleNamespace(success=True, audios=[], error=None, status_message="")
+            finally:
+                generation_finished.set()
+
+        with self._inference(fake_generate_music), self._pending_limit(1):
+            first_response = self.client.post("/release_task", json={"prompt": "first"})
+            self.assertEqual(200, first_response.status_code)
+            first_task_id = first_response.json()["data"]["task_id"]
+            self.assertTrue(generation_started.wait(timeout=2), "generation did not start")
+            generation_task = next(iter(api_routes._generation_task_handles))
+            cancelled = threading.Event()
+            generation_task.add_done_callback(lambda _task: cancelled.set())
+            second_task_id = None
+            try:
+                generation_task.get_loop().call_soon_threadsafe(generation_task.cancel)
+                self.assertTrue(cancelled.wait(timeout=2), "generation task was not cancelled")
+                self.assertEqual(2, self._wait_for_terminal_status(first_task_id)["status"])
+
+                # The worker may still be finishing; cancellation must free admission now.
+                self.assertFalse(
+                    generation_finished.is_set(), "worker finished before cancellation"
+                )
+                second_response = self.client.post("/release_task", json={"prompt": "second"})
+                self.assertEqual(200, second_response.status_code)
+                second_task_id = second_response.json()["data"]["task_id"]
+            finally:
+                release_generation.set()
+                self.assertTrue(generation_finished.wait(timeout=2))
+
+            self._wait_for_terminal_status(first_task_id)
+            if second_task_id is not None:
+                self._wait_for_terminal_status(second_task_id)
+
+    def test_cancellation_releases_slot_after_persistence(self):
+        """Admission remains reserved until cancellation persistence completes."""
+
+        async def run_test():
+            pending_counts = []
+            callback_done = asyncio.Event()
+
+            def mark_cancelled(task_id):
+                pending_counts.append(api_routes._pending_generation_count)
+
+            def on_done(task):
+                api_routes._on_generation_task_done(task, "cancelled-task")
+                callback_done.set()
+
+            with mock.patch.dict(
+                api_routes._task_registry, {}, clear=True
+            ), self._pending_limit(1):
+                api_routes._acquire_generation_slot("cancelled-task")
+                api_routes._register_generation_task("cancelled-task")
+                with mock.patch.object(
+                    api_routes, "_run_serialized", side_effect=asyncio.CancelledError
+                ), mock.patch.object(
+                    api_routes,
+                    "_mark_generation_task_cancelled",
+                    side_effect=mark_cancelled,
+                ):
+                    task = asyncio.create_task(
+                        api_routes._run_generation_task(
+                            "cancelled-task", None, None, {}
+                        )
+                    )
+                    task.add_done_callback(on_done)
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    await asyncio.wait_for(callback_done.wait(), timeout=1)
+                self.assertEqual([1], pending_counts)
+                self.assertEqual(0, api_routes._pending_generation_count)
+
+        asyncio.run(run_test())
+
+    def test_nonpositive_pending_limit_preserves_queue_semantics(self):
+        """Non-positive limits retain asyncio.Queue's unlimited behavior."""
+
+        for limit in (0, -1):
+            with self.subTest(limit=limit), self._pending_limit(limit):
+                api_routes._acquire_generation_slot("first")
+                api_routes._acquire_generation_slot("second")
+                self.assertEqual(2, api_routes._pending_generation_count)
+                api_routes._release_generation_slot("first")
+                api_routes._release_generation_slot("second")
+                self.assertEqual(0, api_routes._pending_generation_count)
+
+    def test_late_worker_update_does_not_reopen_cancelled_task(self):
+        """A late worker update cannot change a cancelled task back to running."""
+
+        error = [{"status": 2, "error": "Generation task cancelled", "status_code": 500}]
+        with mock.patch.dict(api_routes._task_registry, {}, clear=True):
+            api_routes._register_generation_task("cancelled-task")
+            api_routes._update_generation_task("cancelled-task", "failed", error)
+            with mock.patch.object(api_routes, "_release_task_impl", return_value=[]):
+                api_routes._run_generation_in_worker("cancelled-task", None, None, {})
+            self.assertEqual(
+                "failed", api_routes._get_generation_task("cancelled-task")["status"]
+            )
+
+    def test_cancelled_task_remains_queryable_after_eviction(self):
+        """Cancellation persists an error for the cache fallback after eviction."""
+
+        cached = {}
+
+        def store_result(task_id, result, status=None):
+            """Record a result in the fake cache."""
+
+            cached[task_id] = {"status": status or "succeeded", "result": result}
+
+        def get_result(task_id):
+            """Read from the fake cache."""
+
+            return cached.get(task_id)
+
+        error = [{"status": 2, "error": "Generation task cancelled", "status_code": 500}]
+        with mock.patch.dict(api_routes._task_registry, {}, clear=True), mock.patch.object(
+            api_routes, "_TASK_REGISTRY_MAX_SIZE", 1
+        ), mock.patch.object(
+            api_routes, "store_result", side_effect=store_result
+        ) as persist, mock.patch.object(
+            api_routes, "get_result", side_effect=get_result
+        ):
+            api_routes._register_generation_task("cancelled-task")
+            api_routes._mark_generation_task_cancelled("cancelled-task")
+            api_routes._register_generation_task("newer-task")
+            self.assertIsNone(api_routes._get_generation_task("cancelled-task"))
+
+            response = self.client.post(
+                "/query_result", json={"task_id_list": ["cancelled-task"]}
+            )
+
+        self.assertEqual(200, response.status_code)
+        result = response.json()["data"][0]
+        self.assertEqual(2, result["status"])
+        self.assertEqual("Generation task cancelled", json.loads(result["result"])[0]["error"])
+        persist.assert_called_once_with("cancelled-task", error, status="failed")
+
+    def test_late_worker_update_does_not_recreate_evicted_task(self):
+        """A late worker update cannot resurrect an evicted task."""
+
+        with mock.patch.dict(api_routes._task_registry, {}, clear=True), mock.patch.object(
+            api_routes, "_release_task_impl", return_value=[]
+        ):
+            api_routes._run_generation_in_worker("evicted-task", None, None, {})
+            self.assertIsNone(api_routes._get_generation_task("evicted-task"))
+
+    def test_done_callback_releases_slot_when_cancellation_update_fails(self):
+        """Cancellation bookkeeping errors cannot leak an admission slot."""
+
+        with self._pending_limit(1):
+            api_routes._acquire_generation_slot("cancelled-task")
+            task = mock.Mock()
+            task.cancelled.return_value = True
+            with mock.patch.object(
+                api_routes,
+                "_mark_generation_task_cancelled",
+                side_effect=RuntimeError("registry unavailable"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "registry unavailable"):
+                    api_routes._on_generation_task_done(task, "cancelled-task")
+            self.assertEqual(0, api_routes._pending_generation_count)
+            self.assertEqual(set(), api_routes._pending_generation_task_ids)
+
     def test_task_registry_evicts_oldest_when_capped(self):
         """The registry size cap evicts the oldest queued record first."""
 
@@ -358,6 +633,60 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
         result = response.json()["data"][0]
         self.assertEqual(2, result["status"])
         self.assertEqual("boom", json.loads(result["result"])[0]["error"])
+
+
+    def test_late_terminal_update_does_not_recreate_evicted_task(self):
+        """A late terminal update cannot resurrect an evicted task."""
+
+        error = [{"status": 2, "error": "failed", "status_code": 500}]
+        cached = {"status": "failed", "result": error}
+        with mock.patch.dict(api_routes._task_registry, {}, clear=True), mock.patch.object(
+            api_routes, "_TASK_REGISTRY_MAX_SIZE", 1
+        ), mock.patch.object(api_routes, "get_result", return_value=cached):
+            api_routes._register_generation_task("old-task")
+            api_routes._update_generation_task("old-task", "failed", error)
+            api_routes._register_generation_task("new-task")
+            self.assertIsNone(api_routes._get_generation_task("old-task"))
+
+            with mock.patch.object(api_routes, "_TASK_REGISTRY_MAX_SIZE", 10):
+                api_routes._update_generation_task("old-task", "succeeded", [])
+            self.assertIsNone(api_routes._get_generation_task("old-task"))
+
+    def test_terminal_update_does_not_overwrite_failed_task(self):
+        """A late success cannot reopen a task that already failed."""
+
+        error = [{"status": 2, "error": "failed", "status_code": 500}]
+        with mock.patch.dict(api_routes._task_registry, {}, clear=True):
+            api_routes._register_generation_task("terminal-task")
+            api_routes._update_generation_task("terminal-task", "failed", error)
+            api_routes._update_generation_task("terminal-task", "succeeded", [])
+            self.assertEqual(
+                "failed", api_routes._get_generation_task("terminal-task")["status"]
+            )
+
+    def test_uncached_failed_task_is_not_evicted(self):
+        """A cache-write failure must not turn an evicted failure into status 0."""
+
+        error = [{"status": 2, "error": "cancelled", "status_code": 500}]
+        with mock.patch.dict(api_routes._task_registry, {}, clear=True), mock.patch.object(
+            api_routes, "_TASK_REGISTRY_MAX_SIZE", 1
+        ), mock.patch.object(
+            api_routes, "store_result", side_effect=RuntimeError("cache unavailable")
+        ), mock.patch.object(api_routes, "get_result", return_value=None):
+            api_routes._register_generation_task("failed-task")
+            api_routes._mark_generation_task_cancelled("failed-task")
+            api_routes._register_generation_task("new-task")
+
+            response = self.client.post(
+                "/query_result", json={"task_id_list": ["failed-task"]}
+            )
+
+        self.assertEqual(200, response.status_code)
+        result = response.json()["data"][0]
+        self.assertEqual(2, result["status"])
+        self.assertEqual(
+            "Generation task cancelled", json.loads(result["result"])[0]["error"]
+        )
 
 
 if __name__ == "__main__":

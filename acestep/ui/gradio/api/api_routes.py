@@ -207,20 +207,47 @@ _TASK_QUERY_STATUSES = {
     "failed": 2,
 }
 _TASK_REGISTRY_MAX_SIZE = 1000
+# Reuse the standalone API queue limit without adding Gradio config plumbing.
+# Positive values bound queued + running work; non-positive values keep the
+# standalone queue's existing unlimited behavior.
+_PENDING_GENERATION_MAX_SIZE = int(os.getenv("ACESTEP_QUEUE_MAXSIZE", "200"))
+_pending_generation_count = 0
+_pending_generation_task_ids: set[str] = set()
 # Generation and formatting share mutable handler state, so use one worker.
 _generation_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ace-step-generation")
 
 
+def _cached_failed_task(task_id: str) -> bool:
+    """Return whether a failed task can be restored from the result cache."""
+
+    try:
+        data = get_result(task_id)
+    except Exception:
+        logger.exception("Could not read cached Gradio generation task {}", task_id)
+        return False
+    return bool(data and data.get("status") == "failed")
+
+
 def _prune_task_registry_locked() -> None:
-    """Evict oldest terminal tasks first when the registry exceeds its cap."""
+    """Evict queryable terminal tasks without losing uncached failures."""
 
     while len(_task_registry) > _TASK_REGISTRY_MAX_SIZE:
-        terminal_task_ids = [
-            task_id
-            for task_id, task in _task_registry.items()
-            if task["status"] in {"succeeded", "failed"}
-        ]
-        task_id = terminal_task_ids[0] if terminal_task_ids else next(iter(_task_registry))
+        terminal_task_ids = []
+        uncached_failed_task_ids = []
+        for task_id, task in _task_registry.items():
+            status = task["status"]
+            if status == "failed" and not _cached_failed_task(task_id):
+                uncached_failed_task_ids.append(task_id)
+            elif status in {"succeeded", "failed"}:
+                terminal_task_ids.append(task_id)
+
+        if terminal_task_ids:
+            del _task_registry[terminal_task_ids[0]]
+            continue
+        if uncached_failed_task_ids:
+            # The cache write already failed; retain the registry error for polling.
+            return
+        task_id = next(iter(_task_registry))
         del _task_registry[task_id]
 
 
@@ -239,6 +266,31 @@ def _register_generation_task(task_id: str) -> None:
         _prune_task_registry_locked()
 
 
+def _acquire_generation_slot(task_id: str) -> None:
+    """Reserve a pending generation slot or reject a full queue."""
+
+    global _pending_generation_count
+    with _task_registry_lock:
+        if (
+            _PENDING_GENERATION_MAX_SIZE > 0
+            and _pending_generation_count >= _PENDING_GENERATION_MAX_SIZE
+        ):
+            raise HTTPException(status_code=429, detail="Server busy: queue is full")
+        _pending_generation_count += 1
+        _pending_generation_task_ids.add(task_id)
+
+
+def _release_generation_slot(task_id: str) -> None:
+    """Release a reserved slot once, including cancellation callbacks."""
+
+    global _pending_generation_count
+    with _task_registry_lock:
+        if task_id not in _pending_generation_task_ids:
+            return
+        _pending_generation_task_ids.remove(task_id)
+        _pending_generation_count -= 1
+
+
 def _update_generation_task(
     task_id: str,
     status: str,
@@ -247,10 +299,10 @@ def _update_generation_task(
     """Update a task's status and optional result under the registry lock."""
 
     with _task_registry_lock:
-        record = _task_registry.setdefault(
-            task_id,
-            {"id": task_id, "status": "queued", "result": [], "created_at": time.time()},
-        )
+        record = _task_registry.get(task_id)
+        # Late workers must not recreate evicted tasks or reopen terminal tasks.
+        if record is None or record["status"] in {"succeeded", "failed"}:
+            return
         record["status"] = status
         record["updated_at"] = time.time()
         if result is not None:
@@ -503,6 +555,17 @@ def _normalize_param_obj(body: dict) -> None:
     body["param_obj"] = param_obj
 
 
+def _mark_generation_task_cancelled(task_id: str) -> None:
+    """Mark a cancelled generation as a terminal failed task."""
+
+    error = [{"status": 2, "error": "Generation task cancelled", "status_code": 500}]
+    try:
+        store_result(task_id, error, status="failed")
+    except Exception:
+        logger.exception("Could not persist cancelled Gradio generation task {}", task_id)
+    _update_generation_task(task_id, "failed", error)
+
+
 async def _run_generation_task(
     task_id: str,
     dit_handler: Any,
@@ -533,6 +596,17 @@ async def _run_generation_task(
             _update_generation_task(task_id, "succeeded", result)
 
 
+def _on_generation_task_done(task: asyncio.Task, task_id: str) -> None:
+    """Persist cancellation before releasing the task's admission slot."""
+
+    _generation_task_handles.discard(task)
+    try:
+        if task.cancelled():
+            _mark_generation_task_cancelled(task_id)
+    finally:
+        _release_generation_slot(task_id)
+
+
 @router.post("/release_task")
 async def release_task(request: Request, authorization: Optional[str] = Header(None)):
     """Queue music generation and return its task ID immediately."""
@@ -561,13 +635,25 @@ async def release_task(request: Request, authorization: Optional[str] = Header(N
     body.pop("ai_token", None)
     _normalize_param_obj(body)
     task_id = str(uuid4())
-    _register_generation_task(task_id)
-    generation_task = asyncio.create_task(
-        _run_generation_task(task_id, dit_handler, llm_handler, body)
-    )
+    _acquire_generation_slot(task_id)
+    try:
+        _register_generation_task(task_id)
+    except Exception:
+        _release_generation_slot(task_id)
+        raise
+    try:
+        generation_task = asyncio.create_task(
+            _run_generation_task(task_id, dit_handler, llm_handler, body)
+        )
+    except Exception as exc:
+        try:
+            _update_generation_task(task_id, "failed", _generation_error(exc))
+        finally:
+            _release_generation_slot(task_id)
+        raise
     # The event loop only holds weak references to tasks.
     _generation_task_handles.add(generation_task)
-    generation_task.add_done_callback(_generation_task_handles.discard)
+    generation_task.add_done_callback(partial(_on_generation_task_done, task_id=task_id))
     return _wrap_response({"task_id": task_id, "status": "queued"})
 
 
