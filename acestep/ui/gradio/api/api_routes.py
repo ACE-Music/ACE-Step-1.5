@@ -2,6 +2,7 @@
 Gradio API Routes Module
 Add API endpoints compatible with api_server.py and CustomAceStep to Gradio application
 """
+import asyncio
 import atexit
 import json
 import os
@@ -14,6 +15,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from loguru import logger
 
 # Global results directory inside project root
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -193,6 +195,57 @@ def get_result(task_id: str) -> Optional[dict]:
         return _result_cache.get(key)
 
 
+_task_registry: Dict[str, Dict[str, Any]] = {}
+_task_registry_lock = Lock()
+_generation_task_handles = set()
+_TASK_QUERY_STATUSES = {
+    "queued": 0,
+    "running": 0,
+    "succeeded": 1,
+    "failed": 2,
+}
+
+
+def _register_generation_task(task_id: str) -> None:
+    """Register a queued task before scheduling its worker."""
+
+    now = time.time()
+    with _task_registry_lock:
+        _task_registry[task_id] = {
+            "id": task_id,
+            "status": "queued",
+            "result": [],
+            "created_at": now,
+            "updated_at": now,
+        }
+
+
+def _update_generation_task(
+    task_id: str,
+    status: str,
+    result: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Update a task's status and optional result under the registry lock."""
+
+    with _task_registry_lock:
+        record = _task_registry.setdefault(
+            task_id,
+            {"id": task_id, "status": "queued", "result": [], "created_at": time.time()},
+        )
+        record["status"] = status
+        record["updated_at"] = time.time()
+        if result is not None:
+            record["result"] = result
+
+
+def _get_generation_task(task_id: str) -> Optional[Dict[str, Any]]:
+    """Return a snapshot of a task without exposing mutable registry state."""
+
+    with _task_registry_lock:
+        record = _task_registry.get(str(task_id))
+        return dict(record) if record is not None else None
+
+
 router = APIRouter()
 
 
@@ -299,6 +352,18 @@ async def query_result(request: Request, authorization: Optional[str] = Header(N
 
     results = []
     for task_id in task_ids:
+        task = _get_generation_task(task_id)
+        if task is not None:
+            status = _TASK_QUERY_STATUSES[task["status"]]
+            result = task.get("result", []) if status else []
+            results.append({
+                "task_id": task_id,
+                "status": status,
+                "result": json.dumps(result, ensure_ascii=False),
+            })
+            continue
+
+        # Keep supporting results written by older API workers.
         data = get_result(task_id)
         if data and data.get("status") == "succeeded":
             results.append({
@@ -364,9 +429,32 @@ async def format_input(request: Request, authorization: Optional[str] = Header(N
         return _wrap_response(None, code=500, error=str(e))
 
 
+async def _run_generation_task(
+    task_id: str,
+    dit_handler: Any,
+    llm_handler: Any,
+    body: dict,
+) -> None:
+    """Run generation in a worker thread and publish terminal task state."""
+
+    _update_generation_task(task_id, "running")
+    try:
+        result = await asyncio.to_thread(
+            _release_task_impl, dit_handler, llm_handler, body, task_id
+        )
+    except Exception as exc:
+        error = getattr(exc, "detail", str(exc))
+        logger.exception("Gradio generation task {} failed", task_id)
+        _update_generation_task(
+            task_id, "failed", [{"status": 2, "error": error}]
+        )
+    else:
+        _update_generation_task(task_id, "succeeded", result)
+
+
 @router.post("/release_task")
 async def release_task(request: Request, authorization: Optional[str] = Header(None)):
-    """Create music generation task"""
+    """Queue music generation and return its task ID immediately."""
     dit_handler = request.app.state.dit_handler
     llm_handler = request.app.state.llm_handler
 
@@ -382,6 +470,23 @@ async def release_task(request: Request, authorization: Optional[str] = Header(N
 
     verify_token_from_request(body, authorization)
     task_id = str(uuid4())
+    _register_generation_task(task_id)
+    generation_task = asyncio.create_task(
+        _run_generation_task(task_id, dit_handler, llm_handler, body)
+    )
+    # The event loop only holds weak references to tasks.
+    _generation_task_handles.add(generation_task)
+    generation_task.add_done_callback(_generation_task_handles.discard)
+    return _wrap_response({"task_id": task_id, "status": "queued"})
+
+
+def _release_task_impl(
+    dit_handler: Any,
+    llm_handler: Any,
+    body: dict,
+    task_id: str,
+) -> List[Dict[str, Any]]:
+    """Run generation in a worker thread and return its result payload."""
 
     from acestep.inference import generate_music, GenerationParams, GenerationConfig, create_sample, format_sample
 
@@ -581,10 +686,7 @@ async def release_task(request: Request, authorization: Optional[str] = Header(N
             }
             result_data.append(item)
 
-        # Store result
-        store_result(task_id, result_data)
-
-        return _wrap_response({"task_id": task_id, "status": "succeeded"})
+        return result_data
 
     except HTTPException:
         raise
