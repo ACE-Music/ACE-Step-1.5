@@ -122,7 +122,7 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
 
             raise RuntimeError("boom")
 
-        with self._inference(fake_generate_music):
+        with self._inference(fake_generate_music) as store_result:
             response = self.client.post("/release_task", json={"prompt": "soft piano"})
             self.assertEqual(200, response.status_code)
             task_id = response.json()["data"]["task_id"]
@@ -131,6 +131,9 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
 
         self.assertEqual(2, query_data["status"])
         self.assertIn("boom", json.loads(query_data["result"])[0]["error"])
+        store_result.assert_called_once_with(
+            task_id, json.loads(query_data["result"]), status="failed"
+        )
 
     def test_overlapping_submissions_serialize(self):
         """A second generation stays queued until the first worker finishes."""
@@ -229,6 +232,29 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
         self.assertEqual(500, error["status_code"])
         self.assertEqual("failed", api_routes._get_generation_task(task_id)["status"])
 
+    def test_failed_generation_cache_write_failure_keeps_task_failed(self):
+        """A failure-cache error leaves the original failure visible."""
+
+        def fake_generate_music(**_kwargs):
+            """Raise a generation error before the cache write fails."""
+
+            raise RuntimeError("boom")
+
+        with self._inference(fake_generate_music) as store_result:
+            store_result.side_effect = RuntimeError("cache unavailable")
+            response = self.client.post("/release_task", json={"prompt": "soft piano"})
+            self.assertEqual(200, response.status_code)
+            task_id = response.json()["data"]["task_id"]
+            query_data = self._wait_for_terminal_status(task_id)
+
+        self.assertEqual(2, query_data["status"])
+        error = json.loads(query_data["result"])[0]
+        self.assertIn("boom", error["error"])
+        self.assertEqual("failed", api_routes._get_generation_task(task_id)["status"])
+        store_result.assert_called_once_with(
+            task_id, json.loads(query_data["result"]), status="failed"
+        )
+
     def test_generation_http_error_includes_status_code(self):
         """Async generation failures retain an HTTP exception status code."""
 
@@ -270,6 +296,27 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
                 api_routes._register_generation_task(task_id)
             self.assertEqual(2, len(api_routes._task_registry))
             self.assertNotIn("first", api_routes._task_registry)
+
+    def test_evicted_failed_task_uses_cached_error(self):
+        """A failed task remains queryable after registry eviction."""
+
+        task_id = "failed-task"
+        error = [{"status": 2, "error": "boom", "status_code": 500}]
+        cached = {"status": "failed", "result": error}
+        with mock.patch.dict(api_routes._task_registry, {}, clear=True), mock.patch.object(
+            api_routes, "_TASK_REGISTRY_MAX_SIZE", 1
+        ), mock.patch.object(api_routes, "get_result", return_value=cached):
+            api_routes._register_generation_task(task_id)
+            api_routes._update_generation_task(task_id, "failed", error)
+            api_routes._register_generation_task("newer-task")
+            self.assertIsNone(api_routes._get_generation_task(task_id))
+
+            response = self.client.post("/query_result", json={"task_id_list": [task_id]})
+
+        self.assertEqual(200, response.status_code)
+        result = response.json()["data"][0]
+        self.assertEqual(2, result["status"])
+        self.assertEqual("boom", json.loads(result["result"])[0]["error"])
 
 
 if __name__ == "__main__":

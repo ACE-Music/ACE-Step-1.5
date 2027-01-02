@@ -385,10 +385,11 @@ async def query_result(request: Request, authorization: Optional[str] = Header(N
 
         # Keep supporting results written by older API workers.
         data = get_result(task_id)
-        if data and data.get("status") == "succeeded":
+        if data and data.get("status") in {"succeeded", "failed"}:
+            status = _TASK_QUERY_STATUSES[data["status"]]
             results.append({
                 "task_id": task_id,
-                "status": 1,
+                "status": status,
                 "result": json.dumps(data["result"], ensure_ascii=False)
             })
         else:
@@ -516,7 +517,12 @@ async def _run_generation_task(
         )
     except Exception as exc:
         logger.exception("Gradio generation task {} failed", task_id)
-        _update_generation_task(task_id, "failed", _generation_error(exc))
+        error = _generation_error(exc)
+        try:
+            store_result(task_id, error, status="failed")
+        except Exception:
+            logger.exception("Could not persist failed Gradio generation task {}", task_id)
+        _update_generation_task(task_id, "failed", error)
     else:
         try:
             store_result(task_id, result)
