@@ -2,11 +2,14 @@
 Gradio API Routes Module
 Add API endpoints compatible with api_server.py and CustomAceStep to Gradio application
 """
+import asyncio
 import atexit
 import json
 import os
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from threading import Lock
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -14,6 +17,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from loguru import logger
 
 # Global results directory inside project root
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -193,6 +197,145 @@ def get_result(task_id: str) -> Optional[dict]:
         return _result_cache.get(key)
 
 
+_task_registry: Dict[str, Dict[str, Any]] = {}
+_task_registry_lock = Lock()
+_generation_task_handles = set()
+_TASK_QUERY_STATUSES = {
+    "queued": 0,
+    "running": 0,
+    "succeeded": 1,
+    "failed": 2,
+}
+_TASK_REGISTRY_MAX_SIZE = 1000
+# Reuse the standalone API queue limit without adding Gradio config plumbing.
+# Positive values bound queued + running work; non-positive values keep the
+# standalone queue's existing unlimited behavior.
+_PENDING_GENERATION_MAX_SIZE = int(os.getenv("ACESTEP_QUEUE_MAXSIZE", "200"))
+_pending_generation_count = 0
+_pending_generation_task_ids: set[str] = set()
+# Generation and formatting share mutable handler state, so use one worker.
+_generation_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ace-step-generation")
+
+
+def _cached_failed_task(task_id: str) -> bool:
+    """Return whether a failed task can be restored from the result cache."""
+
+    try:
+        data = get_result(task_id)
+    except Exception:
+        logger.exception("Could not read cached Gradio generation task {}", task_id)
+        return False
+    return bool(data and data.get("status") == "failed")
+
+
+def _prune_task_registry_locked(reserve_slot: bool = False) -> None:
+    """Evict queryable terminal tasks without losing uncached failures.
+
+    When ``reserve_slot`` is true, also make room for one new task at the cap.
+    """
+
+    while len(_task_registry) > _TASK_REGISTRY_MAX_SIZE or (
+        reserve_slot and len(_task_registry) >= _TASK_REGISTRY_MAX_SIZE
+    ):
+        terminal_task_ids = []
+        uncached_failed_task_ids = []
+        for task_id, task in _task_registry.items():
+            status = task["status"]
+            if status == "failed" and not _cached_failed_task(task_id):
+                uncached_failed_task_ids.append(task_id)
+            elif status in {"succeeded", "failed"}:
+                terminal_task_ids.append(task_id)
+
+        if terminal_task_ids:
+            del _task_registry[terminal_task_ids[0]]
+            continue
+        if uncached_failed_task_ids:
+            # The cache write already failed; retain the registry error for polling.
+            return
+        task_id = next(iter(_task_registry))
+        del _task_registry[task_id]
+
+
+def _ensure_generation_registry_capacity_locked() -> None:
+    """Make room for a task or reject when retained errors cannot be evicted."""
+
+    if len(_task_registry) < _TASK_REGISTRY_MAX_SIZE:
+        return
+    _prune_task_registry_locked(reserve_slot=True)
+    if len(_task_registry) >= _TASK_REGISTRY_MAX_SIZE:
+        raise HTTPException(status_code=429, detail="Server busy: queue is full")
+
+
+def _register_generation_task(task_id: str) -> None:
+    """Register a queued task before scheduling its worker."""
+
+    now = time.time()
+    with _task_registry_lock:
+        if task_id not in _task_registry:
+            _ensure_generation_registry_capacity_locked()
+        _task_registry[task_id] = {
+            "id": task_id,
+            "status": "queued",
+            "result": [],
+            "created_at": now,
+            "updated_at": now,
+        }
+        _prune_task_registry_locked()
+
+
+def _acquire_generation_slot(task_id: str) -> None:
+    """Reserve a pending generation slot or reject a full queue."""
+
+    global _pending_generation_count
+    with _task_registry_lock:
+        if (
+            _PENDING_GENERATION_MAX_SIZE > 0
+            and _pending_generation_count >= _PENDING_GENERATION_MAX_SIZE
+        ):
+            raise HTTPException(status_code=429, detail="Server busy: queue is full")
+        _ensure_generation_registry_capacity_locked()
+        _pending_generation_count += 1
+        _pending_generation_task_ids.add(task_id)
+
+
+def _release_generation_slot(task_id: str) -> None:
+    """Release a reserved slot once, including cancellation callbacks."""
+
+    global _pending_generation_count
+    with _task_registry_lock:
+        if task_id not in _pending_generation_task_ids:
+            return
+        _pending_generation_task_ids.remove(task_id)
+        _pending_generation_count -= 1
+
+
+def _update_generation_task(
+    task_id: str,
+    status: str,
+    result: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Update a task's status and optional result under the registry lock."""
+
+    with _task_registry_lock:
+        record = _task_registry.get(task_id)
+        # Late workers must not recreate evicted tasks or reopen terminal tasks.
+        if record is None or record["status"] in {"succeeded", "failed"}:
+            return
+        record["status"] = status
+        record["updated_at"] = time.time()
+        if result is not None:
+            record["result"] = result
+        _prune_task_registry_locked()
+
+
+def _get_generation_task(task_id: str) -> Optional[Dict[str, Any]]:
+    """Return a snapshot of a task without exposing mutable registry state."""
+
+    with _task_registry_lock:
+        record = _task_registry.get(str(task_id))
+        return dict(record) if record is not None else None
+
+
 router = APIRouter()
 
 
@@ -299,11 +442,24 @@ async def query_result(request: Request, authorization: Optional[str] = Header(N
 
     results = []
     for task_id in task_ids:
-        data = get_result(task_id)
-        if data and data.get("status") == "succeeded":
+        task = _get_generation_task(task_id)
+        if task is not None:
+            status = _TASK_QUERY_STATUSES[task["status"]]
+            result = task.get("result", []) if status else []
             results.append({
                 "task_id": task_id,
-                "status": 1,
+                "status": status,
+                "result": json.dumps(result, ensure_ascii=False),
+            })
+            continue
+
+        # Keep supporting results written by older API workers.
+        data = get_result(task_id)
+        if data and data.get("status") in {"succeeded", "failed"}:
+            status = _TASK_QUERY_STATUSES[data["status"]]
+            results.append({
+                "task_id": task_id,
+                "status": status,
                 "result": json.dumps(data["result"], ensure_ascii=False)
             })
         else:
@@ -340,7 +496,8 @@ async def format_input(request: Request, authorization: Optional[str] = Header(N
     from acestep.inference import format_sample
 
     try:
-        result = format_sample(
+        result = await _run_serialized(
+            format_sample,
             llm_handler=llm_handler,
             caption=caption,
             lyrics=lyrics,
@@ -364,9 +521,119 @@ async def format_input(request: Request, authorization: Optional[str] = Header(N
         return _wrap_response(None, code=500, error=str(e))
 
 
+async def _run_serialized(func: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run a callable on the single worker shared by generation and formatting."""
+
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _generation_executor, partial(func, *args, **kwargs)
+    )
+
+
+def shutdown_generation_executor() -> None:
+    """Cancel queued work without waiting for the active generation."""
+
+    _generation_executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _generation_error(exc: Exception) -> List[Dict[str, Any]]:
+    """Build a structured task error, including HTTP status information."""
+
+    error = getattr(exc, "detail", str(exc))
+    try:
+        json.dumps(error)
+    except (TypeError, ValueError):
+        error = str(error)
+    return [{
+        "status": 2,
+        "error": error,
+        "status_code": getattr(exc, "status_code", 500),
+    }]
+
+
+def _run_generation_in_worker(
+    task_id: str,
+    dit_handler: Any,
+    llm_handler: Any,
+    body: dict,
+) -> List[Dict[str, Any]]:
+    """Mark a task running only when its serialized worker starts."""
+
+    _update_generation_task(task_id, "running")
+    return _release_task_impl(dit_handler, llm_handler, body)
+
+
+def _normalize_param_obj(body: dict) -> None:
+    """Validate and normalize the optional param_obj before task creation."""
+
+    param_obj = body.get("param_obj", {})
+    if param_obj is None:
+        param_obj = {}
+    elif isinstance(param_obj, str):
+        try:
+            param_obj = json.loads(param_obj)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Malformed param_obj JSON") from exc
+    if not isinstance(param_obj, dict):
+        raise HTTPException(status_code=400, detail="param_obj must be an object")
+    body["param_obj"] = param_obj
+
+
+def _mark_generation_task_cancelled(task_id: str) -> None:
+    """Mark a cancelled generation as a terminal failed task."""
+
+    error = [{"status": 2, "error": "Generation task cancelled", "status_code": 500}]
+    try:
+        store_result(task_id, error, status="failed")
+    except Exception:
+        logger.exception("Could not persist cancelled Gradio generation task {}", task_id)
+    _update_generation_task(task_id, "failed", error)
+
+
+async def _run_generation_task(
+    task_id: str,
+    dit_handler: Any,
+    llm_handler: Any,
+    body: dict,
+) -> None:
+    """Run generation serially and publish its terminal task state."""
+
+    try:
+        result = await _run_serialized(
+            _run_generation_in_worker, task_id, dit_handler, llm_handler, body
+        )
+    except Exception as exc:
+        logger.exception("Gradio generation task {} failed", task_id)
+        error = _generation_error(exc)
+        try:
+            store_result(task_id, error, status="failed")
+        except Exception:
+            logger.exception("Could not persist failed Gradio generation task {}", task_id)
+        _update_generation_task(task_id, "failed", error)
+    else:
+        try:
+            store_result(task_id, result)
+        except Exception as exc:
+            logger.exception("Could not persist Gradio generation task {}", task_id)
+            _update_generation_task(task_id, "failed", _generation_error(exc))
+        else:
+            _update_generation_task(task_id, "succeeded", result)
+
+
+def _on_generation_task_done(task: asyncio.Task, task_id: str) -> None:
+    """Persist cancellation before releasing the task's admission slot."""
+
+    _generation_task_handles.discard(task)
+    try:
+        if task.cancelled():
+            _mark_generation_task_cancelled(task_id)
+    finally:
+        _release_generation_slot(task_id)
+
+
 @router.post("/release_task")
 async def release_task(request: Request, authorization: Optional[str] = Header(None)):
-    """Create music generation task"""
+    """Queue music generation and return its task ID immediately."""
     dit_handler = request.app.state.dit_handler
     llm_handler = request.app.state.llm_handler
 
@@ -374,24 +641,57 @@ async def release_task(request: Request, authorization: Optional[str] = Header(N
         raise HTTPException(status_code=500, detail="DiT model not initialized")
 
     content_type = (request.headers.get("content-type") or "").lower()
-    if "json" in content_type:
-        body = await request.json()
-    else:
-        form = await request.form()
-        body = {k: v for k, v in form.items()}
+    try:
+        if "json" in content_type:
+            body = await request.json()
+        else:
+            form = await request.form()
+            body = {k: v for k, v in form.items()}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        detail = "Malformed JSON payload" if "json" in content_type else "Malformed form payload"
+        raise HTTPException(status_code=400, detail=detail) from exc
 
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON payload must be an object")
     verify_token_from_request(body, authorization)
+    body.pop("ai_token", None)
+    _normalize_param_obj(body)
     task_id = str(uuid4())
+    _acquire_generation_slot(task_id)
+    try:
+        _register_generation_task(task_id)
+    except Exception:
+        _release_generation_slot(task_id)
+        raise
+    try:
+        generation_task = asyncio.create_task(
+            _run_generation_task(task_id, dit_handler, llm_handler, body)
+        )
+    except Exception as exc:
+        try:
+            _update_generation_task(task_id, "failed", _generation_error(exc))
+        finally:
+            _release_generation_slot(task_id)
+        raise
+    # The event loop only holds weak references to tasks.
+    _generation_task_handles.add(generation_task)
+    generation_task.add_done_callback(partial(_on_generation_task_done, task_id=task_id))
+    return _wrap_response({"task_id": task_id, "status": "queued"})
+
+
+def _release_task_impl(
+    dit_handler: Any,
+    llm_handler: Any,
+    body: dict,
+) -> List[Dict[str, Any]]:
+    """Run generation in a worker thread and return its result payload."""
 
     from acestep.inference import generate_music, GenerationParams, GenerationConfig, create_sample, format_sample
 
-    # Parse param_obj if provided
-    param_obj = body.get("param_obj", {})
-    if isinstance(param_obj, str):
-        try:
-            param_obj = json.loads(param_obj)
-        except Exception:
-            param_obj = {}
+    _normalize_param_obj(body)
+    param_obj = body["param_obj"]
 
     # Helper to get param with aliases
     def get_param(key, *aliases, default=None):
@@ -581,10 +881,7 @@ async def release_task(request: Request, authorization: Optional[str] = Header(N
             }
             result_data.append(item)
 
-        # Store result
-        store_result(task_id, result_data)
-
-        return _wrap_response({"task_id": task_id, "status": "succeeded"})
+        return result_data
 
     except HTTPException:
         raise
