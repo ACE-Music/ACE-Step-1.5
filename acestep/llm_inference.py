@@ -25,6 +25,12 @@ from transformers.generation.logits_process import (
 from acestep.llm_backend_compat import get_vllm_preflight_warning
 from acestep.constrained_logits_processor import MetadataConstrainedLogitsProcessor
 from acestep.llm_generation_lock import create_lm_generation_lock, serialize_lm_generation
+from acestep.llm_suspension import (
+    LM_SUSPENDED_STATUS,
+    SuspendedLm,
+    can_reuse_tokenizer,
+    release_vllm_engine,
+)
 from acestep.constants import DEFAULT_LM_INSTRUCTION, DEFAULT_LM_UNDERSTAND_INSTRUCTION, DEFAULT_LM_INSPIRED_INSTRUCTION, DEFAULT_LM_REWRITE_INSTRUCTION, DURATION_MIN, DURATION_MAX
 from acestep.gpu_config import get_lm_gpu_memory_ratio, get_gpu_memory_gb, get_lm_model_size, get_global_gpu_config
 
@@ -80,6 +86,12 @@ class LLMHandler:
         self._hf_model_for_scoring = None
         self._lm_full_model_path = None
         self._last_initialize_config = None
+        self._lm_tokenizer_path = None
+
+        # LM suspension (see acestep/llm_suspension.py)
+        self._suspended_lm: Optional[SuspendedLm] = None
+        self._vllm_memory_ratio: Optional[float] = None
+        self._resume_memory_ratio: Optional[float] = None
 
         # MLX model reference (used when llm_backend == "mlx")
         self._mlx_model = None
@@ -134,6 +146,7 @@ class LLMHandler:
                         self.llm.reset()
                 except Exception:
                     pass
+                release_vllm_engine(self.llm)
                 self._cleanup_torch_distributed_state()
             self.llm = None
             self.llm_tokenizer = None
@@ -522,6 +535,9 @@ class LLMHandler:
         Returns:
             (status_message, success)
         """
+        if self._suspended_lm is not None:
+            return LM_SUSPENDED_STATUS, False
+
         try:
             if device == "auto":
                 if torch.cuda.is_available():
@@ -609,30 +625,34 @@ class LLMHandler:
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
 
-            logger.info("loading 5Hz LM tokenizer... it may take 80~90s")
-            start_time = time.time()
-            # TODO: load tokenizer too slow, not found solution yet
-            llm_tokenizer = AutoTokenizer.from_pretrained(full_lm_model_path, use_fast=True)
-            logger.info(f"5Hz LM tokenizer loaded successfully in {time.time() - start_time:.2f} seconds")
-            self.llm_tokenizer = llm_tokenizer
+            if can_reuse_tokenizer(self, full_lm_model_path):
+                logger.info("Reusing the loaded 5Hz LM tokenizer and constrained processor")
+            else:
+                logger.info("loading 5Hz LM tokenizer... it may take 80~90s")
+                start_time = time.time()
+                # TODO: load tokenizer too slow, not found solution yet
+                llm_tokenizer = AutoTokenizer.from_pretrained(full_lm_model_path, use_fast=True)
+                logger.info(f"5Hz LM tokenizer loaded successfully in {time.time() - start_time:.2f} seconds")
+                self.llm_tokenizer = llm_tokenizer
 
-            # Initialize shared constrained decoding processor (one-time initialization)
-            # Use GPU-based max_duration to limit duration values in constrained decoding
-            logger.info("Initializing constrained decoding processor...")
-            processor_start = time.time()
+                # Initialize shared constrained decoding processor (one-time initialization)
+                # Use GPU-based max_duration to limit duration values in constrained decoding
+                logger.info("Initializing constrained decoding processor...")
+                processor_start = time.time()
 
-            gpu_config = get_global_gpu_config()
-            # Use max_duration_with_lm since LM is being initialized
-            max_duration_for_constraint = gpu_config.max_duration_with_lm
-            logger.info(f"Setting constrained decoding max_duration to {max_duration_for_constraint}s based on GPU config (tier: {gpu_config.tier})")
+                gpu_config = get_global_gpu_config()
+                # Use max_duration_with_lm since LM is being initialized
+                max_duration_for_constraint = gpu_config.max_duration_with_lm
+                logger.info(f"Setting constrained decoding max_duration to {max_duration_for_constraint}s based on GPU config (tier: {gpu_config.tier})")
 
-            self.constrained_processor = MetadataConstrainedLogitsProcessor(
-                tokenizer=self.llm_tokenizer,
-                enabled=True,
-                debug=False,
-                max_duration=max_duration_for_constraint,
-            )
-            logger.info(f"Constrained processor initialized in {time.time() - processor_start:.2f} seconds")
+                self.constrained_processor = MetadataConstrainedLogitsProcessor(
+                    tokenizer=self.llm_tokenizer,
+                    enabled=True,
+                    debug=False,
+                    max_duration=max_duration_for_constraint,
+                )
+                logger.info(f"Constrained processor initialized in {time.time() - processor_start:.2f} seconds")
+                self._lm_tokenizer_path = full_lm_model_path
 
             # Disable CUDA/HIP graph capture on ROCm (unverified on RDNA3 Windows),
             # on Jetson (SDPA paged-cache decode calls .item() during capture),
@@ -818,6 +838,10 @@ class LLMHandler:
                 min_ratio=0.1,
                 max_ratio=0.9
             )
+            # A resumed LM keeps its first ratio, so its KV cache does not change size.
+            if self._resume_memory_ratio is not None:
+                gpu_memory_utilization = self._resume_memory_ratio
+            self._vllm_memory_ratio = gpu_memory_utilization
 
             if low_gpu_memory_mode:
                 self.max_model_len = 2048

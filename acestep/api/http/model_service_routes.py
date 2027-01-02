@@ -155,6 +155,9 @@ def register_model_service_routes(
                 "version": "1.0",
                 "models_initialized": bool(getattr(app.state, "_initialized", False)),
                 "llm_initialized": inventory["llm_initialized"],
+                "llm_suspended": bool(
+                    getattr(getattr(app.state, "llm_handler", None), "_suspended_lm", None)
+                ),
                 "loaded_model": inventory["default_model"],
                 "loaded_lm_model": inventory["loaded_lm_model"],
             }

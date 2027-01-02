@@ -48,8 +48,19 @@ class LLMEngine:
         atexit.register(self.exit)
 
     def exit(self):
-        self.model_runner.call("exit")
-        del self.model_runner
+        """Shut the engine down and free its GPU memory. Safe to call twice.
+
+        The ``atexit`` hook holds a bound method, and so this engine, its weights
+        and its KV cache. Without unregistering it, dropping every other
+        reference to the engine never releases the VRAM.
+        """
+        atexit.unregister(self.exit)
+        model_runner = getattr(self, "model_runner", None)
+        if model_runner is None:
+            return
+        self.model_runner = None
+        model_runner.call("exit")
+        del model_runner
         for p in self.ps:
             p.join()
 
