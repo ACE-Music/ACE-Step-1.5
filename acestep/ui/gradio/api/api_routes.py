@@ -8,6 +8,8 @@ import json
 import os
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from threading import Lock
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -204,6 +206,22 @@ _TASK_QUERY_STATUSES = {
     "succeeded": 1,
     "failed": 2,
 }
+_TASK_REGISTRY_MAX_SIZE = 1000
+# Generation and formatting share mutable handler state, so use one worker.
+_generation_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ace-step-generation")
+
+
+def _prune_task_registry_locked() -> None:
+    """Evict oldest terminal tasks first when the registry exceeds its cap."""
+
+    while len(_task_registry) > _TASK_REGISTRY_MAX_SIZE:
+        terminal_task_ids = [
+            task_id
+            for task_id, task in _task_registry.items()
+            if task["status"] in {"succeeded", "failed"}
+        ]
+        task_id = terminal_task_ids[0] if terminal_task_ids else next(iter(_task_registry))
+        del _task_registry[task_id]
 
 
 def _register_generation_task(task_id: str) -> None:
@@ -218,6 +236,7 @@ def _register_generation_task(task_id: str) -> None:
             "created_at": now,
             "updated_at": now,
         }
+        _prune_task_registry_locked()
 
 
 def _update_generation_task(
@@ -236,6 +255,7 @@ def _update_generation_task(
         record["updated_at"] = time.time()
         if result is not None:
             record["result"] = result
+        _prune_task_registry_locked()
 
 
 def _get_generation_task(task_id: str) -> Optional[Dict[str, Any]]:
@@ -405,7 +425,8 @@ async def format_input(request: Request, authorization: Optional[str] = Header(N
     from acestep.inference import format_sample
 
     try:
-        result = format_sample(
+        result = await _run_serialized(
+            format_sample,
             llm_handler=llm_handler,
             caption=caption,
             lyrics=lyrics,
@@ -429,27 +450,81 @@ async def format_input(request: Request, authorization: Optional[str] = Header(N
         return _wrap_response(None, code=500, error=str(e))
 
 
+async def _run_serialized(func: Any, *args: Any, **kwargs: Any) -> Any:
+    """Run a callable on the single worker shared by generation and formatting."""
+
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _generation_executor, partial(func, *args, **kwargs)
+    )
+
+
+def _generation_error(exc: Exception) -> List[Dict[str, Any]]:
+    """Build a structured task error, including HTTP status information."""
+
+    error = getattr(exc, "detail", str(exc))
+    try:
+        json.dumps(error)
+    except (TypeError, ValueError):
+        error = str(error)
+    return [{
+        "status": 2,
+        "error": error,
+        "status_code": getattr(exc, "status_code", 500),
+    }]
+
+
+def _run_generation_in_worker(
+    task_id: str,
+    dit_handler: Any,
+    llm_handler: Any,
+    body: dict,
+) -> List[Dict[str, Any]]:
+    """Mark a task running only when its serialized worker starts."""
+
+    _update_generation_task(task_id, "running")
+    return _release_task_impl(dit_handler, llm_handler, body)
+
+
+def _normalize_param_obj(body: dict) -> None:
+    """Validate and normalize the optional param_obj before task creation."""
+
+    param_obj = body.get("param_obj", {})
+    if param_obj is None:
+        param_obj = {}
+    elif isinstance(param_obj, str):
+        try:
+            param_obj = json.loads(param_obj)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Malformed param_obj JSON") from exc
+    if not isinstance(param_obj, dict):
+        raise HTTPException(status_code=400, detail="param_obj must be an object")
+    body["param_obj"] = param_obj
+
+
 async def _run_generation_task(
     task_id: str,
     dit_handler: Any,
     llm_handler: Any,
     body: dict,
 ) -> None:
-    """Run generation in a worker thread and publish terminal task state."""
+    """Run generation serially and publish its terminal task state."""
 
-    _update_generation_task(task_id, "running")
     try:
-        result = await asyncio.to_thread(
-            _release_task_impl, dit_handler, llm_handler, body, task_id
+        result = await _run_serialized(
+            _run_generation_in_worker, task_id, dit_handler, llm_handler, body
         )
     except Exception as exc:
-        error = getattr(exc, "detail", str(exc))
         logger.exception("Gradio generation task {} failed", task_id)
-        _update_generation_task(
-            task_id, "failed", [{"status": 2, "error": error}]
-        )
+        _update_generation_task(task_id, "failed", _generation_error(exc))
     else:
-        _update_generation_task(task_id, "succeeded", result)
+        try:
+            store_result(task_id, result)
+        except Exception as exc:
+            logger.exception("Could not persist Gradio generation task {}", task_id)
+            _update_generation_task(task_id, "failed", _generation_error(exc))
+        else:
+            _update_generation_task(task_id, "succeeded", result)
 
 
 @router.post("/release_task")
@@ -462,13 +537,22 @@ async def release_task(request: Request, authorization: Optional[str] = Header(N
         raise HTTPException(status_code=500, detail="DiT model not initialized")
 
     content_type = (request.headers.get("content-type") or "").lower()
-    if "json" in content_type:
-        body = await request.json()
-    else:
-        form = await request.form()
-        body = {k: v for k, v in form.items()}
+    try:
+        if "json" in content_type:
+            body = await request.json()
+        else:
+            form = await request.form()
+            body = {k: v for k, v in form.items()}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        detail = "Malformed JSON payload" if "json" in content_type else "Malformed form payload"
+        raise HTTPException(status_code=400, detail=detail) from exc
 
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON payload must be an object")
     verify_token_from_request(body, authorization)
+    _normalize_param_obj(body)
     task_id = str(uuid4())
     _register_generation_task(task_id)
     generation_task = asyncio.create_task(
@@ -484,19 +568,13 @@ def _release_task_impl(
     dit_handler: Any,
     llm_handler: Any,
     body: dict,
-    task_id: str,
 ) -> List[Dict[str, Any]]:
     """Run generation in a worker thread and return its result payload."""
 
     from acestep.inference import generate_music, GenerationParams, GenerationConfig, create_sample, format_sample
 
-    # Parse param_obj if provided
-    param_obj = body.get("param_obj", {})
-    if isinstance(param_obj, str):
-        try:
-            param_obj = json.loads(param_obj)
-        except Exception:
-            param_obj = {}
+    _normalize_param_obj(body)
+    param_obj = body["param_obj"]
 
     # Helper to get param with aliases
     def get_param(key, *aliases, default=None):

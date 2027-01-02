@@ -1,4 +1,4 @@
-"""Regression tests for asynchronous Gradio generation task submission."""
+"""Regression tests for asynchronous Gradio generation task lifecycle."""
 
 import json
 import threading
@@ -9,9 +9,10 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from acestep.ui.gradio.api import api_routes
 from acestep.ui.gradio.api.api_routes import set_api_key, setup_api_routes_to_app
 
 
@@ -38,14 +39,16 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
 
     @contextmanager
     def _inference(self, generate_music):
-        """Replace inference with a deterministic fake and lightweight params."""
+        """Replace inference with fakes and yield the result-store mock."""
 
         with mock.patch("acestep.inference.generate_music", side_effect=generate_music), mock.patch(
             "acestep.inference.GenerationParams", new=lambda **kwargs: SimpleNamespace(**kwargs)
         ), mock.patch(
             "acestep.inference.GenerationConfig", new=lambda **kwargs: SimpleNamespace(**kwargs)
-        ):
-            yield
+        ), mock.patch(
+            "acestep.ui.gradio.api.api_routes.store_result"
+        ) as store_result:
+            yield store_result
 
     def _wait_for_terminal_status(self, task_id):
         """Poll the public query endpoint until a task reaches status 1 or 2."""
@@ -128,6 +131,145 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
 
         self.assertEqual(2, query_data["status"])
         self.assertIn("boom", json.loads(query_data["result"])[0]["error"])
+
+    def test_overlapping_submissions_serialize(self):
+        """A second generation stays queued until the first worker finishes."""
+
+        first_started = threading.Event()
+        release_first = threading.Event()
+        second_started = threading.Event()
+        active = 0
+        max_active = 0
+        call_count = 0
+        state_lock = threading.Lock()
+
+        def fake_generate_music(**_kwargs):
+            """Hold the first call and record overlapping worker execution."""
+
+            nonlocal active, max_active, call_count
+            with state_lock:
+                call_count += 1
+                call_number = call_count
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                if call_number == 1:
+                    first_started.set()
+                    if not release_first.wait(timeout=5):
+                        raise AssertionError("test did not release first generation")
+                else:
+                    second_started.set()
+                return SimpleNamespace(success=True, audios=[], error=None, status_message="")
+            finally:
+                with state_lock:
+                    active -= 1
+
+        with self._inference(fake_generate_music):
+            first_response = self.client.post("/release_task", json={"prompt": "first"})
+            self.assertEqual(200, first_response.status_code)
+            first_task_id = first_response.json()["data"]["task_id"]
+            self.assertTrue(first_started.wait(timeout=2), "first generation did not start")
+            second_response = self.client.post("/release_task", json={"prompt": "second"})
+            self.assertEqual(200, second_response.status_code)
+            second_task_id = second_response.json()["data"]["task_id"]
+            try:
+                self.assertFalse(second_started.wait(timeout=0.2), "second generation ran early")
+                self.assertEqual(
+                    "running", api_routes._get_generation_task(first_task_id)["status"]
+                )
+                self.assertEqual(
+                    "queued", api_routes._get_generation_task(second_task_id)["status"]
+                )
+            finally:
+                release_first.set()
+
+            self.assertTrue(second_started.wait(timeout=2), "second generation did not start")
+            first_query = self._wait_for_terminal_status(first_task_id)
+            second_query = self._wait_for_terminal_status(second_task_id)
+
+        self.assertEqual(1, max_active)
+        self.assertEqual(1, first_query["status"])
+        self.assertEqual(1, second_query["status"])
+
+    def test_success_path_writes_result_cache(self):
+        """A successful generation persists its result for restart fallback."""
+
+        def fake_generate_music(**_kwargs):
+            """Return a successful empty generation result."""
+
+            return SimpleNamespace(success=True, audios=[], error=None, status_message="")
+
+        with self._inference(fake_generate_music) as store_result:
+            response = self.client.post("/release_task", json={"prompt": "soft piano"})
+            self.assertEqual(200, response.status_code)
+            task_id = response.json()["data"]["task_id"]
+            query_data = self._wait_for_terminal_status(task_id)
+
+        self.assertEqual(1, query_data["status"])
+        store_result.assert_called_once_with(task_id, [])
+
+    def test_cache_write_failure_marks_task_failed(self):
+        """A persistence error must not leave a task running forever."""
+
+        def fake_generate_music(**_kwargs):
+            """Return a successful generation before the cache write fails."""
+
+            return SimpleNamespace(success=True, audios=[], error=None, status_message="")
+
+        with self._inference(fake_generate_music) as store_result:
+            store_result.side_effect = RuntimeError("cache unavailable")
+            response = self.client.post("/release_task", json={"prompt": "soft piano"})
+            self.assertEqual(200, response.status_code)
+            task_id = response.json()["data"]["task_id"]
+            query_data = self._wait_for_terminal_status(task_id)
+
+        self.assertEqual(2, query_data["status"])
+        error = json.loads(query_data["result"])[0]
+        self.assertIn("cache unavailable", error["error"])
+        self.assertEqual(500, error["status_code"])
+        self.assertEqual("failed", api_routes._get_generation_task(task_id)["status"])
+
+    def test_generation_http_error_includes_status_code(self):
+        """Async generation failures retain an HTTP exception status code."""
+
+        def fake_generate_music(**_kwargs):
+            """Raise a validation-style error from inside generation."""
+
+            raise HTTPException(status_code=422, detail="invalid generation")
+
+        with self._inference(fake_generate_music):
+            response = self.client.post("/release_task", json={"prompt": "soft piano"})
+            task_id = response.json()["data"]["task_id"]
+            query_data = self._wait_for_terminal_status(task_id)
+
+        self.assertEqual(2, query_data["status"])
+        error = json.loads(query_data["result"])[0]
+        self.assertEqual(422, error["status_code"])
+        self.assertEqual("invalid generation", error["error"])
+
+    def test_malformed_json_is_rejected_before_task_creation(self):
+        """Malformed JSON is a synchronous 400 and creates no task."""
+
+        with mock.patch.object(api_routes, "_register_generation_task") as register:
+            response = self.client.post(
+                "/release_task",
+                content="{",
+                headers={"content-type": "application/json"},
+            )
+
+        self.assertEqual(400, response.status_code)
+        register.assert_not_called()
+
+    def test_task_registry_evicts_oldest_when_capped(self):
+        """The registry size cap evicts the oldest queued record first."""
+
+        with mock.patch.dict(api_routes._task_registry, {}, clear=True), mock.patch.object(
+            api_routes, "_TASK_REGISTRY_MAX_SIZE", 2
+        ):
+            for task_id in ("first", "second", "third"):
+                api_routes._register_generation_task(task_id)
+            self.assertEqual(2, len(api_routes._task_registry))
+            self.assertNotIn("first", api_routes._task_registry)
 
 
 if __name__ == "__main__":
