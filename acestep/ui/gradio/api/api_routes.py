@@ -558,6 +558,7 @@ async def release_task(request: Request, authorization: Optional[str] = Header(N
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="JSON payload must be an object")
     verify_token_from_request(body, authorization)
+    body.pop("ai_token", None)
     _normalize_param_obj(body)
     task_id = str(uuid4())
     _register_generation_task(task_id)

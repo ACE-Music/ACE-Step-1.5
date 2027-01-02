@@ -50,12 +50,14 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
         ) as store_result:
             yield store_result
 
-    def _wait_for_terminal_status(self, task_id):
+    def _wait_for_terminal_status(self, task_id, headers=None):
         """Poll the public query endpoint until a task reaches status 1 or 2."""
 
         deadline = time.monotonic() + 3
         while True:
-            response = self.client.post("/query_result", json={"task_id_list": [task_id]})
+            response = self.client.post(
+                "/query_result", json={"task_id_list": [task_id]}, headers=headers
+            )
             self.assertEqual(200, response.status_code)
             data = response.json()["data"][0]
             if data["status"] != 0:
@@ -134,6 +136,45 @@ class GradioReleaseTaskAsyncTests(unittest.TestCase):
         store_result.assert_called_once_with(
             task_id, json.loads(query_data["result"]), status="failed"
         )
+
+    def test_release_task_strips_ai_token_before_generation(self):
+        """Authentication uses the token, but generation receives no token."""
+
+        set_api_key("expected-test-token")
+        with mock.patch.object(
+            api_routes, "_release_task_impl", side_effect=ValueError("bad temperature")
+        ) as release_impl, mock.patch.object(api_routes, "store_result"):
+            response = self.client.post(
+                "/release_task",
+                json={
+                    "prompt": "soft piano",
+                    "lm_temperature": "bad",
+                    "ai_token": "expected-test-token",
+                },
+            )
+            self.assertEqual(200, response.status_code)
+            task_id = response.json()["data"]["task_id"]
+            query_data = self._wait_for_terminal_status(
+                task_id, headers={"Authorization": "Bearer expected-test-token"}
+            )
+
+        self.assertEqual(2, query_data["status"])
+        release_impl.assert_called_once()
+        generation_body = release_impl.call_args[0][2]
+        self.assertNotIn("ai_token", generation_body)
+
+    def test_release_task_rejects_wrong_ai_token(self):
+        """A bad body token still fails authentication before task creation."""
+
+        set_api_key("expected-test-token")
+        with mock.patch.object(api_routes, "_register_generation_task") as register:
+            response = self.client.post(
+                "/release_task",
+                json={"prompt": "soft piano", "ai_token": "wrong-test-token"},
+            )
+
+        self.assertEqual(401, response.status_code)
+        register.assert_not_called()
 
     def test_overlapping_submissions_serialize(self):
         """A second generation stays queued until the first worker finishes."""
